@@ -61,7 +61,6 @@ th {
 
 .macdown-resizable-table {
     display: table;
-    table-layout: fixed;
     width: max-content;
     max-width: none;
 }

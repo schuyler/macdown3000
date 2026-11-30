@@ -788,4 +788,80 @@ static BOOL MPCustomPropertyResolves(NSString *css, NSUInteger *index,
     [webView close];
 }
 
+
+#pragma mark - Resizable Table Layout (Issue #710)
+
+// Before any drag, a preview table must lay out from its content. An engine
+// that runs fixed table layout on it sizes the columns from the (empty)
+// <colgroup> and collapses them. The collapse itself does not reproduce on
+// every WebKit; the layout algorithm the page asks for does.
+- (void)testResizableTableUsesAutoLayoutBeforeAnyDrag
+{
+    NSURL *cssURL = [[NSBundle mainBundle] URLForResource:@"export"
+                                            withExtension:@"css"
+                                             subdirectory:@"Extensions"];
+    NSURL *scriptURL = [[NSBundle mainBundle] URLForResource:@"table-resize"
+                                               withExtension:@"js"
+                                                subdirectory:@"Extensions"];
+    XCTAssertNotNil(cssURL, @"The bundled export.css is missing");
+    XCTAssertNotNil(scriptURL, @"The bundled table-resize.js is missing");
+    if (!cssURL || !scriptURL)
+        return;
+
+    NSString *html =
+        @"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+         "<link rel=\"stylesheet\" href=\"export.css\"></head><body>"
+         "<table><thead><tr><th>Name</th><th>Description of the item</th></tr>"
+         "</thead><tbody><tr><td>one</td><td>The first item in the list</td>"
+         "</tr></tbody></table>"
+         "<script src=\"table-resize.js\"></script></body></html>";
+
+    NSWindow *window = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, 800, 600)
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;  // ARC owns the window.
+    WebView *webView = [[WebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)];
+    window.contentView = webView;
+    [webView.mainFrame loadHTMLString:html
+                              baseURL:cssURL.URLByDeletingLastPathComponent];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
+    while ((webView.isLoading || !webView.mainFrame.DOMDocument.body
+            || ![[webView stringByEvaluatingJavaScriptFromString:
+                    @"String(document.readyState)"]
+                    isEqualToString:@"complete"])
+           && deadline.timeIntervalSinceNow > 0)
+    {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+
+    NSString *json = [webView stringByEvaluatingJavaScriptFromString:
+        @"JSON.stringify((function () {"
+         "var table = document.querySelector('table');"
+         "var headers = table.querySelectorAll('thead th');"
+         "return {resizable: table.classList.contains('macdown-resizable-table'),"
+         "layout: getComputedStyle(table).tableLayout,"
+         "widths: Array.prototype.map.call(headers, function (th) {"
+         "return th.getBoundingClientRect().width;}),"
+         "padding: getComputedStyle(headers[0]).paddingRight};})())"];
+    NSDictionary *table = [NSJSONSerialization
+        JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
+                   options:0 error:NULL];
+    XCTAssertNotNil(table, @"The page did not report its table: %@", json);
+
+    XCTAssertEqualObjects(table[@"padding"], @"14px",
+                          @"Control: export.css must have loaded");
+    XCTAssertEqualObjects(table[@"resizable"], @YES,
+                          @"table-resize.js must mark the table resizable");
+    XCTAssertEqualObjects(table[@"layout"], @"auto",
+                          @"An undragged table must lay out from its content");
+    NSArray<NSNumber *> *widths = table[@"widths"];
+    XCTAssertEqual(widths.count, 2u);
+    for (NSNumber *width in widths)
+        XCTAssertGreaterThan(width.doubleValue, 0.0,
+                             @"Header columns must not collapse: %@", widths);
+    [webView close];
+}
+
 @end
