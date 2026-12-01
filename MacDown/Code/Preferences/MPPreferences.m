@@ -96,12 +96,11 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     // Run migration on background queue to prevent blocking main thread
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @try {
-            // Use Apple's built-in initWithSuiteName: instead of custom category
-            NSUserDefaults *legacyDefaults =
-                [[NSUserDefaults alloc] initWithSuiteName:legacyDomain];
-
+            // Only the persistent domain: a suite's dictionaryRepresentation
+            // also includes the global and registration domains.
             // This call may hang on macOS Sequoia if preferences are inaccessible
-            legacyPrefs = [legacyDefaults.dictionaryRepresentation copy];
+            legacyPrefs = [[NSUserDefaults standardUserDefaults]
+                           persistentDomainForName:legacyDomain];
             migrationSucceeded = YES;
         }
         @catch (NSException *exception) {

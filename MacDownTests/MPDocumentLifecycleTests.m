@@ -1201,6 +1201,8 @@
     NSString *text = @"கொகொகொ\n  cd";
     MPEditorView *editor = [self editorWithString:text
                                         selection:NSMakeRange(text.length, 0)];
+    // A windowless view has no layout yet; an on-screen editor line does.
+    [editor.layoutManager ensureLayoutForTextContainer:editor.textContainer];
 
     @try {
         preferences.editorSmartHome = YES;
