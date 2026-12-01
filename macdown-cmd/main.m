@@ -14,9 +14,6 @@
 #import "MPArgumentProcessor.h"
 
 
-const NSUInteger kMPPathEncoding = NSUTF8StringEncoding;
-
-
 NSRunningApplication *MPRunningMacDownInstance()
 {
     NSArray *runningInstances = [NSRunningApplication
@@ -121,9 +118,9 @@ int main(int argc, const char * argv[])
         NSMutableOrderedSet<NSURL *> *folderURLs = [NSMutableOrderedSet orderedSet];
         for (NSString *arg in argproc.arguments)
         {
-            NSString *escaped =
-                [arg stringByAddingPercentEscapesUsingEncoding:kMPPathEncoding];
-            NSURL *url = [NSURL URLWithString:escaped relativeToURL:pwdUrl];
+            if (!arg.length)
+                continue;
+            NSURL *url = [NSURL fileURLWithPath:arg relativeToURL:pwdUrl];
             BOOL isDir = NO;
             if ([fm fileExistsAtPath:url.path isDirectory:&isDir] && isDir)
                 [folderURLs addObject:url];

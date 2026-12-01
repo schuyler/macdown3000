@@ -43,7 +43,8 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     if (!self)
         return nil;
 
-    [self migratePreferencesFromLegacyBundleIdentifierIfNeeded];
+    [self migratePreferencesFromDomain:@"com.uranusjr.macdown"
+                              toDomain:kMPApplicationSuiteName];
 
     NSString *version =
         [NSBundle mainBundle].infoDictionary[@"CFBundleVersion"];
@@ -73,9 +74,8 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     return self;
 }
 
-- (void)migratePreferencesFromLegacyBundleIdentifierIfNeeded
+- (void)migratePreferencesFromDomain:(NSString *)legacyDomain toDomain:(NSString *)domain
 {
-    static NSString * const kMPLegacyBundleIdentifier = @"com.uranusjr.macdown";
     static NSString * const kMPMigrationCompletedKey = @"MPDidMigrateFromLegacyBundleIdentifier";
     static const NSTimeInterval kMPMigrationTimeout = 2.0;  // 2 seconds
 
@@ -86,7 +86,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
         return;
 
     NSLog(@"[MPPreferences] Starting preferences migration from legacy bundle identifier: %@",
-          kMPLegacyBundleIdentifier);
+          legacyDomain);
 
     // Create semaphore for timeout control
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
@@ -96,12 +96,11 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     // Run migration on background queue to prevent blocking main thread
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @try {
-            // Use Apple's built-in initWithSuiteName: instead of custom category
-            NSUserDefaults *legacyDefaults =
-                [[NSUserDefaults alloc] initWithSuiteName:kMPLegacyBundleIdentifier];
-
+            // Only the persistent domain: a suite's dictionaryRepresentation
+            // also includes the global and registration domains.
             // This call may hang on macOS Sequoia if preferences are inaccessible
-            legacyPrefs = [legacyDefaults.dictionaryRepresentation copy];
+            legacyPrefs = [[NSUserDefaults standardUserDefaults]
+                           persistentDomainForName:legacyDomain];
             migrationSucceeded = YES;
         }
         @catch (NSException *exception) {
@@ -157,7 +156,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @try {
             NSUserDefaults *currentSuite =
-                [[NSUserDefaults alloc] initWithSuiteName:kMPApplicationSuiteName];
+                [[NSUserDefaults alloc] initWithSuiteName:domain];
 
             for (NSString *key in legacyPrefs)
             {
@@ -170,7 +169,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
                 // to ensure proper suite targeting
                 [currentSuite setObject:value
                                  forKey:key
-                           inSuiteNamed:kMPApplicationSuiteName];
+                           inSuiteNamed:domain];
                 migratedCount++;
             }
 

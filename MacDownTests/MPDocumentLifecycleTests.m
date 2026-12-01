@@ -33,6 +33,13 @@
 @property (nonatomic) BOOL alreadyRenderingInWeb;
 @property (nonatomic) BOOL renderToWebPending;
 @property (weak) WebView *preview;
+- (void)setupEditor:(NSString *)changedKey;
+- (BOOL)textViewShouldMoveToLeftEndOfLine:(NSTextView *)textView;
+- (NSString *)presumedFileName;
+- (IBAction)toggleOrderedList:(id)sender;
+- (IBAction)toggleUnorderedList:(id)sender;
+- (IBAction)toggleBlockquote:(id)sender;
+- (IBAction)toggleUnderline:(id)sender;
 @end
 
 @interface MPRenderer (LifecycleTesting)
@@ -1065,6 +1072,208 @@
     [document close];
     preferences.htmlHardWrap = originalHardWrap;
     preferences.htmlTaskList = originalTaskList;
+}
+
+
+#pragma mark - Editor Actions (zydon69 re-lands)
+
+// Returns an editor wired into self.document; the caller must keep it alive
+// because the document holds it weakly.
+- (MPEditorView *)editorWithString:(NSString *)string selection:(NSRange)range
+{
+    MPEditorView *editor =
+        [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+    editor.string = string;
+    editor.selectedRange = range;
+    self.document.editor = editor;
+    return editor;
+}
+
+- (void)testToggleOrderedListRemovesNumbering
+{
+    MPEditorView *editor = [self editorWithString:@"1. foo"
+                                        selection:NSMakeRange(0, 0)];
+    [self.document toggleOrderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"foo");
+    [self.document toggleOrderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"1. foo");
+
+    editor = [self editorWithString:@"12. first\n123. second"
+                          selection:NSMakeRange(0, 21)];
+    [self.document toggleOrderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"first\nsecond");
+}
+
+- (void)testToggleOrderedListWithCaretInLaterLineMarker
+{
+    for (NSUInteger caret = 2; caret <= 3; caret++)
+    {
+        MPEditorView *editor = [self editorWithString:@"x\n1. foo"
+                                            selection:NSMakeRange(caret, 0)];
+        [self.document toggleOrderedList:nil];
+        XCTAssertEqualObjects(editor.string, @"x\nfoo");
+        XCTAssertEqual(editor.selectedRange.location, 2u,
+                       @"caret at %lu", (unsigned long)caret);
+        XCTAssertEqual(editor.selectedRange.length, 0u,
+                       @"caret at %lu", (unsigned long)caret);
+    }
+}
+
+- (void)testToggleUnorderedListAndBlockquoteRemoveMarkers
+{
+    NSString *marker = [MPPreferences sharedInstance].editorUnorderedListMarker;
+
+    MPEditorView *editor = [self editorWithString:@"- foo"
+                                        selection:NSMakeRange(0, 0)];
+    [self.document toggleUnorderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"foo");
+    [self.document toggleUnorderedList:nil];
+    XCTAssertEqualObjects(editor.string,
+                          [marker stringByAppendingString:@"foo"]);
+
+    editor = [self editorWithString:@"> foo" selection:NSMakeRange(0, 0)];
+    [self.document toggleBlockquote:nil];
+    XCTAssertEqualObjects(editor.string, @"foo");
+    [self.document toggleBlockquote:nil];
+    XCTAssertEqualObjects(editor.string, @"> foo");
+
+    editor = [self editorWithString:@"x\n- foo" selection:NSMakeRange(2, 0)];
+    [self.document toggleUnorderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"x\nfoo");
+    XCTAssertEqual(editor.selectedRange.location, 2u);
+    XCTAssertEqual(editor.selectedRange.length, 0u);
+}
+
+- (void)testHighlighterFootnoteFlagFollowsPreference
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalFootnotes = preferences.extensionFootnotes;
+    MPEditorView *editor = [self editorWithString:@"" selection:NSMakeRange(0, 0)];
+    HGMarkdownHighlighter *highlighter =
+        [[HGMarkdownHighlighter alloc] initWithTextView:editor
+                                           waitInterval:0.0];
+    self.document.highlighter = highlighter;
+
+    @try {
+        for (NSNumber *enabled in @[@NO, @YES])
+        {
+            preferences.extensionFootnotes = enabled.boolValue;
+            [self.document setupEditor:@"extensionFootnotes"];
+            XCTAssertEqual((highlighter.extensions & pmh_EXT_NOTES) != 0,
+                           enabled.boolValue,
+                           @"extensionFootnotes = %@", enabled);
+        }
+    }
+    @finally {
+        [highlighter deactivate];
+        preferences.extensionFootnotes = originalFootnotes;
+    }
+}
+
+- (void)testUnderlineActionMatchesExtensionSetting
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalUnderline = preferences.extensionUnderline;
+
+    @try {
+        preferences.extensionUnderline = NO;
+        MPEditorView *editor = [self editorWithString:@"text"
+                                            selection:NSMakeRange(0, 4)];
+        [self.document toggleUnderline:nil];
+        XCTAssertEqualObjects(editor.string, @"<u>text</u>");
+
+        preferences.extensionUnderline = YES;
+        editor = [self editorWithString:@"text" selection:NSMakeRange(0, 4)];
+        [self.document toggleUnderline:nil];
+        XCTAssertEqualObjects(editor.string, @"_text_");
+    }
+    @finally {
+        preferences.extensionUnderline = originalUnderline;
+    }
+}
+
+- (void)testSmartHomeWithSplitVowelGlyphsMovesToFirstContentCharacter
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalSmartHome = preferences.editorSmartHome;
+
+    // Each U+0B95 U+0BCA lays out as 3 glyphs for 2 characters.
+    NSString *text = @"கொகொகொ\n  cd";
+    MPEditorView *editor = [self editorWithString:text
+                                        selection:NSMakeRange(text.length, 0)];
+    // A windowless view has no layout yet; an on-screen editor line does.
+    [editor.layoutManager ensureLayoutForTextContainer:editor.textContainer];
+
+    @try {
+        preferences.editorSmartHome = YES;
+        BOOL movesToLineStart =
+            [self.document textViewShouldMoveToLeftEndOfLine:editor];
+        XCTAssertFalse(movesToLineStart,
+                       @"Smart Home must be handled, not fall through to column 0");
+        XCTAssertEqual(editor.selectedRange.location, 9u);
+        XCTAssertEqual(editor.selectedRange.length, 0u);
+    }
+    @finally {
+        preferences.editorSmartHome = originalSmartHome;
+    }
+}
+
+- (void)testBackspaceDeletesSelectionWithoutDeletingMatchingPairAroundIt
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalComplete = preferences.editorCompleteMatchingCharacters;
+    MPEditorView *editor = [self editorWithString:@"[]"
+                                        selection:NSMakeRange(1, 1)];
+    editor.delegate = self.document;
+
+    @try {
+        preferences.editorCompleteMatchingCharacters = YES;
+        [editor doCommandBySelector:@selector(deleteBackward:)];
+        XCTAssertEqualObjects(editor.string, @"[");
+        XCTAssertEqual(editor.selectedRange.location, 1u);
+        XCTAssertEqual(editor.selectedRange.length, 0u);
+    }
+    @finally {
+        editor.delegate = nil;
+        preferences.editorCompleteMatchingCharacters = originalComplete;
+    }
+}
+
+- (void)testPresumedFileNameIgnoresListTitle
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalDetect = preferences.htmlDetectFrontMatter;
+    MPEditorView *editor = [self editorWithString:@""
+                                        selection:NSMakeRange(0, 0)];
+
+    @try {
+        preferences.htmlDetectFrontMatter = YES;
+        editor.string = @"---\ntitle: [a, b]\n---\n# Heading\n";
+        XCTAssertEqualObjects(self.document.presumedFileName, @"Heading");
+
+        editor.string = @"---\ntitle: Plain\n---\n# Heading\n";
+        XCTAssertEqualObjects(self.document.presumedFileName, @"Plain");
+    }
+    @finally {
+        preferences.htmlDetectFrontMatter = originalDetect;
+    }
+}
+
+- (void)testPresumedFileNameIgnoresRecursiveTitle
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalDetect = preferences.htmlDetectFrontMatter;
+    MPEditorView *editor = [self editorWithString:@""
+                                        selection:NSMakeRange(0, 0)];
+
+    @try {
+        preferences.htmlDetectFrontMatter = YES;
+        editor.string = @"---\ntitle: &t [*t]\n---\n# Heading\n";
+        XCTAssertEqualObjects(self.document.presumedFileName, @"Heading");
+    }
+    @finally {
+        preferences.htmlDetectFrontMatter = originalDetect;
+    }
 }
 
 @end
