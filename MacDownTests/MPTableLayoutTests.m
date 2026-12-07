@@ -205,6 +205,14 @@ static NSString *MPSmallTable(void)
         @[@[@"x", @"a short sentence with several words in it"]]);
 }
 
+// A table whose widest text is one word, so its column's narrowest auto
+// width is the whole word (the #711 case).
+static NSString *MPWordTable(void)
+{
+    return MPTableHTML(@[@"Key", @"Value"],
+                       @[@[@"x", @"Supercalifragilisticexpialidocious"]]);
+}
+
 // A table whose widest text is a header label.
 static NSString *MPHeaderTable(void)
 {
@@ -376,6 +384,21 @@ static NSString *MPPreviewStateDescription(NSDictionary *state)
     XCTAssertGreaterThan([after[@"lines"] integerValue],
                          [before[@"lines"] integerValue],
                          @"The narrowed body cell did not wrap: %@", r);
+}
+
+- (void)testDraggedColumnNarrowsBelowLongestWordAndWraps
+{
+    [self loadBody:MPWordTable()];
+    NSDictionary *r = [self evaluate:@"__mdt.dragAndMeasure(1, -150, 1)"];
+    NSDictionary *before = r[@"before"], *after = r[@"after"];
+    XCTAssertEqual([before[@"lines"] integerValue], (NSInteger)1,
+                   @"The fixture's word should start on one line: %@", r);
+    XCTAssertLessThan([after[@"width"] doubleValue],
+                      [before[@"width"] doubleValue] - 100.0,
+                      @"The column did not narrow below its word: %@", r);
+    XCTAssertGreaterThan([after[@"lines"] integerValue],
+                         [before[@"lines"] integerValue],
+                         @"The narrowed word did not wrap: %@", r);
 }
 
 - (void)testDraggedColumnNarrowsBelowHeaderLabelAndWraps
