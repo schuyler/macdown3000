@@ -13,6 +13,7 @@
 #import "HGMarkdownHighlighter.h"
 #import "HGMarkdownHighlightingStyle.h"
 #import "pmh_definitions.h"
+#import "pmh_parser.h"
 #import "MPUtilities.h"
 
 
@@ -604,6 +605,82 @@
         XCTAssertNotNil(htmlBlockStyle.attributesToAdd[NSForegroundColorAttributeName],
                         @"Theme '%@' HTMLBLOCK style should set a foreground color",
                         name);
+    }
+}
+
+#pragma mark - ATX Heading Detection Tests
+
+// Parses `markdown` with the editor highlighter's grammar and returns the
+// matched text of every ATX heading element of the given level.
+- (NSArray<NSString *> *)headingsAtLevel:(int)level
+                              inMarkdown:(NSString *)markdown
+{
+    NSData *utf8 = [markdown dataUsingEncoding:NSUTF8StringEncoding];
+    char *buffer = calloc(utf8.length + 1, 1);
+    memcpy(buffer, utf8.bytes, utf8.length);
+
+    pmh_element **result = NULL;
+    pmh_markdown_to_elements(buffer, pmh_EXT_NONE, &result);
+
+    NSMutableArray<NSString *> *headings = [NSMutableArray array];
+    pmh_element_type type = (pmh_element_type)(pmh_H1 + level - 1);
+    for (pmh_element *e = result[type]; e != NULL; e = e->next) {
+        NSString *text = [markdown substringWithRange:
+                          NSMakeRange(e->pos, e->end - e->pos)];
+        [headings addObject:[text stringByTrimmingCharactersInSet:
+                             NSCharacterSet.newlineCharacterSet]];
+    }
+    pmh_free_elements(result);
+    free(buffer);
+    return headings;
+}
+
+- (void)testATXHeadingWithSpaceIsHighlighted
+{
+    NSArray *h1 = [self headingsAtLevel:1 inMarkdown:@"# Title\n"];
+    XCTAssertEqualObjects(h1, @[@"# Title"]);
+    NSArray *h3 = [self headingsAtLevel:3 inMarkdown:@"### Three\n"];
+    XCTAssertEqualObjects(h3, @[@"### Three"]);
+}
+
+- (void)testATXHeadingWithTabIsHighlighted
+{
+    NSArray *h1 = [self headingsAtLevel:1 inMarkdown:@"#\tTitle\n"];
+    XCTAssertEqualObjects(h1, @[@"#\tTitle"]);
+}
+
+// A '#' that runs straight into text (an issue number or hashtag) is not an
+// ATX heading, matching CommonMark. This covers the editor highlighter only.
+- (void)testHashFollowedByTextIsNotAHeading
+{
+    NSArray *issueNumber =
+        [self headingsAtLevel:1 inMarkdown:@"#198 fixed in this release\n"];
+    XCTAssertEqual(issueNumber.count, 0U);
+    NSArray *hashtag = [self headingsAtLevel:1 inMarkdown:@"#hashtag\n"];
+    XCTAssertEqual(hashtag.count, 0U);
+}
+
+// A wrapped paragraph line that begins with an issue number stays part of the
+// paragraph instead of ending it with a heading.
+- (void)testWrappedLineStartingWithIssueNumberIsNotAHeading
+{
+    NSString *markdown = @"This was reported in\n#198 and fixed later\n";
+    XCTAssertEqual([self headingsAtLevel:1 inMarkdown:markdown].count, 0U);
+}
+
+- (void)testRealHeadingAfterIssueNumberLineIsStillHighlighted
+{
+    NSString *markdown = @"#198 notes\n\n# Real\n";
+    NSArray *h1 = [self headingsAtLevel:1 inMarkdown:markdown];
+    XCTAssertEqualObjects(h1, @[@"# Real"]);
+}
+
+- (void)testSevenHashesIsNotAHeading
+{
+    for (int level = 1; level <= 6; level++) {
+        NSArray *found = [self headingsAtLevel:level
+                                    inMarkdown:@"####### seven\n"];
+        XCTAssertEqual(found.count, 0U, @"Level %d", level);
     }
 }
 
