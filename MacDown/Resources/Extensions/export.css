@@ -35,8 +35,9 @@ th {
     overflow-wrap: normal;
 }
 
-/* Wide tables - give every theme a horizontal scroll container so columns keep
- * their natural width instead of compressing to the pane width (Issue #432).
+/* Wide tables - cap every theme's tables at the pane width. Cells wrap to fit;
+ * content that cannot wrap, such as a long unbroken token, scrolls inside the
+ * table instead of widening the page (Issues #432, #682).
  *
  * Scoped to screen media on purpose: this stylesheet is also present when the
  * preview is printed to PDF, where WebKit switches to print media. A scroll
@@ -59,11 +60,20 @@ th {
     }
 }
 
-.macdown-resizable-table {
+/* A table with a dragged column (table-resize.js, preview only). The script
+ * sets a pixel width on every <col> and the table's width to their sum, so
+ * fixed layout gives each column exactly its width, narrower than its content
+ * included. Undragged tables never carry this class and keep the screen rule
+ * above. */
+.macdown-table-sized {
     display: table;
     table-layout: fixed;
-    width: max-content;
     max-width: none;
+}
+
+.macdown-table-sized th {
+    white-space: normal;
+    overflow-wrap: break-word;
 }
 
 .macdown-table-resizable {
