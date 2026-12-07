@@ -132,6 +132,16 @@
                   @"Should render paragraph as <p>");
 }
 
+- (void)testRenderDoesNotTreatIssueNumberAsHeading
+{
+    NSString *html = [self.renderer renderMarkdown:@"#198 fixed\n"];
+
+    XCTAssertTrue([html containsString:@"<p>#198 fixed</p>"],
+                  @"A hash followed by text should stay a paragraph");
+    XCTAssertFalse([html containsString:@"<h1"],
+                   @"A hash followed by text should not become a heading");
+}
+
 - (void)testRenderReturnsCompleteHTMLDocument
 {
     NSString *markdown = @"# Test";
