@@ -105,7 +105,7 @@
       if (savedWidth !== undefined && savedWidth !== null) {
         setColumnWidth(colgroup.children[j], savedWidth);
       } else {
-        colgroup.children[j].style.width = widths[j] + 'px';
+        setColumnWidth(colgroup.children[j], widths[j]);
       }
     }
     table.classList.add(SIZED_CLASS);
