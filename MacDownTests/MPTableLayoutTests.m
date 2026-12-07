@@ -135,7 +135,8 @@ static NSString * const kMPTableHarness =
     @"      var dragged = snapshot(t(0), 0, column);\n"
     @"      document.body.innerHTML = freshHTML;\n"
     @"      window.macdownInitTableResize();\n"
-    @"      return { dragged: dragged, after: snapshot(t(0), 0, column) };\n"
+    @"      return { dragged: dragged, after: snapshot(t(0), 0, column),\n"
+    @"               state: state(t(0)) };\n"
     @"    },\n"
     @"    // R5: undragged tables, and a motionless click, leave no preview state.\n"
     @"    untouchedState: function () {\n"
@@ -458,6 +459,28 @@ static NSString *MPPreviewStateDescription(NSDictionary *state)
                                [r[@"dragged"][@"width"] doubleValue], 2.0,
                                @"The dragged width was lost on re-render: %@",
                                r);
+}
+
+
+// A re-render can land while the table is not laid out (inside a closed
+// <details>, say), where cells measure 0 wide.
+- (void)testRerenderWhileTableIsNotLaidOutKeepsUndraggedColumnWidths
+{
+    NSString *table = MPTableHTML(@[@"One", @"Two", @"Three"],
+                                  @[@[@"a", @"b", @"c"]]);
+    [self loadBody:table];
+    NSString *expression = [NSString stringWithFormat:
+        @"__mdt.dragThenRerender(0, 40, %@)",
+        MPJSStringLiteral([NSString stringWithFormat:
+            @"<div style=\"display:none\">%@</div>", table])];
+    NSDictionary *r = [self evaluate:expression];
+    NSArray<NSString *> *cols =
+        [r[@"state"][@"colWidths"] componentsSeparatedByString:@","];
+    XCTAssertEqual(cols.count, (NSUInteger)3, @"%@", r);
+    for (NSUInteger i = 1; i < cols.count; i++)
+        XCTAssertGreaterThanOrEqual(cols[i].doubleValue, 48.0,
+            @"Column %lu collapsed after the re-render: %@",
+            (unsigned long)i, r);
 }
 
 
