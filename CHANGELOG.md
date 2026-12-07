@@ -1,9 +1,9 @@
 # Changelog
 
 <!-- rc-temp -->
-## [3000.0.9-rc.1] - 2026-11-01
+## [3000.0.9-rc.2] - 2026-12-07
 
-This release candidate adds a preference to hide horizontal rules, the `[-]` indeterminate task state, and Danish and Finnish preference-pane translations. It fixes a batch of preview, Mermaid, split-pane, document-restore and localization-layout bugs, and tightens preview navigation and several file-handling paths.
+This release candidate adds a preference to hide horizontal rules, the `[-]` indeterminate task state, and Danish and Finnish preference-pane translations. It fixes a batch of preview, table-layout, Mermaid, split-pane, undo, document-restore and localization-layout bugs, and tightens preview navigation and several file-handling paths.
 
 ### Added
 
@@ -35,6 +35,8 @@ This release candidate adds a preference to hide horizontal rules, the `[-]` ind
 - Fix a hang in Homebrew detection when the subprocess writes more output than the pipe buffer holds (PR #621) -- thanks @zydon69 for the contribution!
 - Ignore Return on directories with Markdown-like names in the folder sidebar (PR #615) -- thanks @zydon69 for the contribution!
 - Correct several localized labels and the plural rules for the word/character counters in Czech, Ukrainian and Slovak (PR #636) -- thanks @zydon69 for the contribution!
+- Fix preview tables collapsing to near-zero-width columns on older macOS versions, and tables running past the edge of the preview pane without wrapping their cells. Tables now fit the pane and wrap, and a dragged column can be made narrower than its content (#710, #682, #711, PR #722) -- thanks @Anderl-LL and @RayBB for the reports!
+- Fix Undo, Redo and "Ensure newline at end of file on save" doing nothing while the editor pane is hidden (#708, #685, PR #709, PR #686) -- thanks @jbkjr for the reports and the contributions!
 
 ### Security
 
