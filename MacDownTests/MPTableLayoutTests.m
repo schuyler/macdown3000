@@ -221,6 +221,13 @@ static NSString *MPHeaderTable(void)
 
 @implementation MPTableLayoutTests
 
+- (void)setUp
+{
+    [super setUp];
+    // A page that fails to load makes every measurement meaningless.
+    self.continueAfterFailure = NO;
+}
+
 - (void)tearDown
 {
     [self.window close];
@@ -413,10 +420,17 @@ static NSString *MPPreviewStateDescription(NSDictionary *state)
 - (void)testDraggedWidthSurvivesIncrementalRerender
 {
     [self loadBody:MPSmallTable()];
+    double natural = [[self.webView stringByEvaluatingJavaScriptFromString:
+        @"String(document.querySelectorAll('th')[1]"
+         ".getBoundingClientRect().width)"] doubleValue];
     NSString *expression = [NSString stringWithFormat:
         @"__mdt.dragThenRerender(1, 150, %@)",
         MPJSStringLiteral(MPSmallTable())];
     NSDictionary *r = [self evaluate:expression];
+    XCTAssertGreaterThan([r[@"dragged"][@"width"] doubleValue],
+                         natural + 100.0,
+                         @"The drag before the re-render did not widen: %@",
+                         r);
     XCTAssertEqualWithAccuracy([r[@"after"][@"width"] doubleValue],
                                [r[@"dragged"][@"width"] doubleValue], 2.0,
                                @"The dragged width was lost on re-render: %@",
