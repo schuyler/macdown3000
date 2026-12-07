@@ -87,6 +87,8 @@ static NSString * const kMPAnchorModelJS = @"(function() {"
 static const CGFloat kMPMinZoom = 0.5;
 static const CGFloat kMPMaxZoom = 3.0;
 
+static const CGFloat kMPPathBarHeight = 22.0;
+
 NS_INLINE NSString *MPEditorPreferenceKeyWithValueKey(NSString *key)
 {
     if (!key.length)
@@ -431,6 +433,11 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
 @property (nonatomic, strong) MPFolderSidebarViewController *sidebarController;
 @property (nonatomic, strong) MPSidebarSplitView *outerSplitView;
 
+// Document path bar along the bottom edge of the window.
+@property (nonatomic, strong) NSView *pathBar;
+@property (nonatomic, strong) NSPathControl *pathControl;
+@property (nonatomic, strong) NSLayoutConstraint *pathBarHeight;
+
 // Completion handlers for deferred operations when preview is hidden (issue #16)
 @property (strong) NSMutableArray<void (^)(void)> *renderCompletionHandlers;
 
@@ -772,6 +779,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 {
     [super windowControllerDidLoadNib:controller];
     [self installFolderSidebarForController:controller];
+    [self installDocumentPathBarForController:controller];
 
     // All files use their absolute path to keep their window states.
     NSString *autosaveName = kMPDefaultAutosaveName;
@@ -942,6 +950,126 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     if (range.length > length - range.location)
         range.length = length - range.location;
     return range;
+}
+
+#pragma mark - Document path bar
+
+- (void)setFileURL:(NSURL *)url
+{
+    [super setFileURL:url];
+    if ([NSThread isMainThread])
+    {
+        [self updateDocumentPathBar];
+    }
+    else
+    {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf updateDocumentPathBar];
+        });
+    }
+}
+
+// Places a path control below the window's main view (the editor/preview
+// split view, or the sidebar split view that wraps it). Runs after the folder
+// sidebar is installed, so it pins whichever of the two fills the window.
+- (void)installDocumentPathBarForController:(NSWindowController *)controller
+{
+    NSView *content = controller.window.contentView;
+    NSView *main = self.outerSplitView ?: self.splitView;
+    if (!content || !main || main.superview != content || self.pathBar)
+        return;
+
+    // Release the main view's pins to the content view (the nib's constraints,
+    // or none for the autoresizing sidebar split view) and re-pin it above
+    // the bar.
+    NSMutableArray<NSLayoutConstraint *> *stale = [NSMutableArray array];
+    for (NSLayoutConstraint *constraint in content.constraints)
+    {
+        if (constraint.firstItem == main || constraint.secondItem == main)
+            [stale addObject:constraint];
+    }
+    [NSLayoutConstraint deactivateConstraints:stale];
+    main.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSView *bar = [[NSView alloc] initWithFrame:NSZeroRect];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSBox *separator = [[NSBox alloc] initWithFrame:NSZeroRect];
+    separator.boxType = NSBoxSeparator;
+    separator.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSPathControl *pathControl = [[NSPathControl alloc] initWithFrame:NSZeroRect];
+    pathControl.translatesAutoresizingMaskIntoConstraints = NO;
+    pathControl.pathStyle = NSPathStyleStandard;
+    pathControl.controlSize = NSControlSizeSmall;
+    pathControl.font = [NSFont systemFontOfSize:
+        [NSFont systemFontSizeForControlSize:NSControlSizeSmall]];
+    pathControl.editable = NO;
+    pathControl.focusRingType = NSFocusRingTypeNone;
+    pathControl.backgroundColor = [NSColor clearColor];
+    pathControl.target = self;
+    pathControl.doubleAction = @selector(revealPathBarItem:);
+    // A long path truncates its middle components instead of widening the
+    // window.
+    [pathControl setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+        forOrientation:NSLayoutConstraintOrientationHorizontal];
+    pathControl.accessibilityLabel =
+        NSLocalizedString(@"Document path", @"Accessibility label of the document path bar");
+    pathControl.accessibilityIdentifier = @"document-path-bar";
+
+    [bar addSubview:separator];
+    [bar addSubview:pathControl];
+    [content addSubview:bar];
+
+    NSLayoutConstraint *height =
+        [bar.heightAnchor constraintEqualToConstant:kMPPathBarHeight];
+    [NSLayoutConstraint activateConstraints:@[
+        [main.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [main.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [main.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [main.bottomAnchor constraintEqualToAnchor:bar.topAnchor],
+        [bar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [bar.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        height,
+        [separator.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [separator.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [separator.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [pathControl.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor
+                                                  constant:6.0],
+        [pathControl.trailingAnchor constraintLessThanOrEqualToAnchor:bar.trailingAnchor
+                                                             constant:-6.0],
+        [pathControl.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor
+                                                  constant:0.5],
+    ]];
+
+    self.pathBar = bar;
+    self.pathControl = pathControl;
+    self.pathBarHeight = height;
+    [self updateDocumentPathBar];
+}
+
+// Shows the document's file URL, or collapses the bar while the document has
+// no file on disk (untitled, never saved).
+- (void)updateDocumentPathBar
+{
+    if (!self.pathBar)
+        return;
+    NSURL *url = self.fileURL;
+    BOOL hasFile = url.isFileURL;
+    self.pathControl.URL = hasFile ? url : nil;
+    self.pathControl.toolTip = hasFile ? url.path : nil;
+    self.pathBar.hidden = !hasFile;
+    self.pathBarHeight.constant = hasFile ? kMPPathBarHeight : 0.0;
+}
+
+// Double-clicking a path component reveals it in Finder.
+- (IBAction)revealPathBarItem:(id)sender
+{
+    NSURL *url = self.pathControl.clickedPathItem.URL ?: self.fileURL;
+    if (url.isFileURL)
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
 }
 
 #pragma mark - Folder sidebar
