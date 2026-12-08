@@ -10,6 +10,11 @@
 #import "MPPreferences.h"
 #import "hoedown_html_patch.h"
 
+@interface MPPreferences (MigrationTesting)
+- (void)migratePreferencesFromDomain:(NSString *)legacyDomain
+                            toDomain:(NSString *)domain;
+@end
+
 @interface MPPreferencesTests : XCTestCase
 @property MPPreferences *preferences;
 @property NSDictionary *oldFontInfo;
@@ -1225,6 +1230,46 @@
         [defaults setObject:originalTaskListFlag forKey:@"MPDidApplyTaskListDefaultFix"];
     else
         [defaults removeObjectForKey:@"MPDidApplyTaskListDefaultFix"];
+}
+
+#pragma mark - Legacy Preference Migration
+
+- (void)testLegacyMigrationReadsOnlyTheLegacyPersistentDomain
+{
+    NSString *uuid = [NSUUID UUID].UUIDString;
+    NSString *legacyDomain = [@"test.legacy." stringByAppendingString:uuid];
+    NSString *currentDomain = [@"test.current." stringByAppendingString:uuid];
+    NSString *legacyProbe = [@"legacyProbe" stringByAppendingString:uuid];
+    NSString *registeredProbe = [@"registeredProbe" stringByAppendingString:uuid];
+    NSString *flagKey = @"MPDidMigrateFromLegacyBundleIdentifier";
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id originalFlag = [defaults objectForKey:flagKey];
+
+    @try {
+        [defaults setPersistentDomain:@{legacyProbe: @"legacy"}
+                              forName:legacyDomain];
+        [defaults registerDefaults:@{registeredProbe: @"registered"}];
+        [defaults removeObjectForKey:flagKey];
+
+        [self.preferences migratePreferencesFromDomain:legacyDomain
+                                              toDomain:currentDomain];
+
+        NSDictionary *migrated =
+            [defaults persistentDomainForName:currentDomain];
+        XCTAssertEqualObjects(migrated[legacyProbe], @"legacy",
+                              @"Keys from the legacy persistent domain must be copied");
+        XCTAssertNil(migrated[registeredProbe],
+                     @"Keys from other domains in the search list must not be copied");
+    }
+    @finally {
+        [defaults removePersistentDomainForName:legacyDomain];
+        [defaults removePersistentDomainForName:currentDomain];
+        if (originalFlag)
+            [defaults setObject:originalFlag forKey:flagKey];
+        else
+            [defaults removeObjectForKey:flagKey];
+    }
 }
 
 @end
