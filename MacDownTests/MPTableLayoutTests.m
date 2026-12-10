@@ -368,6 +368,23 @@ static NSString *MPPreviewStateDescription(NSDictionary *state)
                          @"The token does not scroll inside the table: %@", g);
 }
 
+- (void)testLongInlineCodeInTableCellWraps
+{
+    NSString *token = [@"" stringByPaddingToLength:300 withString:@"a"
+                                      startingAtIndex:0];
+    NSString *code = [NSString stringWithFormat:@"<code>%@</code>", token];
+    NSString *body = MPTableHTML(@[@"Key", @"Value"],
+                                 @[@[@"token", code]]);
+    [self loadBody:body];
+    NSDictionary *g = [self evaluate:@"__mdt.tokenScroll()"];
+    XCTAssertLessThanOrEqual([g[@"tableWidth"] doubleValue],
+                             [g[@"paneWidth"] doubleValue],
+                             @"The inline-code table is wider than the pane: %@", g);
+    XCTAssertLessThanOrEqual([g[@"tableScrollWidth"] doubleValue],
+                             [g[@"tableClientWidth"] doubleValue] + 4.0,
+                             @"Inline code did not wrap inside the table cell: %@", g);
+}
+
 
 #pragma mark - R2: dragged columns narrow below their content
 

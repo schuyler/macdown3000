@@ -76,6 +76,24 @@ th {
     overflow-wrap: break-word;
 }
 
+/* Long inline code inside table cells can wrap; fenced code blocks are unaffected. */
+@media screen {
+    table code,
+    table tt {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+
+    /* Keep code blocks inside table cells preformatted. */
+    table pre code,
+    table pre tt {
+        white-space: pre;
+        word-break: normal;
+        overflow-wrap: normal;
+    }
+}
+
 .macdown-table-resizable {
     position: relative;
     padding-right: 14px;
