@@ -58,22 +58,32 @@ th {
         max-width: 100%;
         overflow-x: auto;
     }
+
+    /* A table with a dragged column (table-resize.js, preview only). The
+     * script sets a pixel width on every <col> and the table's width to their
+     * sum, so fixed layout gives each column exactly its width, narrower than
+     * its content included. Undragged tables never carry this class and keep
+     * the rule above. */
+    .macdown-table-sized {
+        display: table;
+        table-layout: fixed;
+        max-width: none;
+    }
+
+    .macdown-table-sized th {
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
 }
 
-/* A table with a dragged column (table-resize.js, preview only). The script
- * sets a pixel width on every <col> and the table's width to their sum, so
- * fixed layout gives each column exactly its width, narrower than its content
- * included. Undragged tables never carry this class and keep the screen rule
- * above. */
-.macdown-table-sized {
-    display: table;
-    table-layout: fixed;
-    max-width: none;
-}
-
-.macdown-table-sized th {
-    white-space: normal;
-    overflow-wrap: break-word;
+/* Printed, a dragged table drops the script's inline pixel widths and lays
+ * out like an undragged one. :where() keeps this rule's specificity at zero
+ * so print.css's `table:has(code)` width still wins. */
+@media print {
+    :where(.macdown-table-sized),
+    :where(.macdown-table-sized) col {
+        width: auto !important;
+    }
 }
 
 .macdown-table-resizable {

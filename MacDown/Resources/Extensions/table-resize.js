@@ -94,6 +94,8 @@
   // Sets every column to `saved[i]` when present, otherwise to its
   // auto-layout width as measured from the header cells, and enters the
   // sized state. The caller must have reset the table to auto first.
+  // A table that is not laid out measures 0 wide; those columns get
+  // MIN_WIDTH rather than collapsing.
   function freezeLayout(table, colgroup, saved) {
     var cells = headerCells(table);
     var widths = [];
@@ -105,7 +107,7 @@
       if (savedWidth !== undefined && savedWidth !== null) {
         setColumnWidth(colgroup.children[j], savedWidth);
       } else {
-        colgroup.children[j].style.width = widths[j] + 'px';
+        colgroup.children[j].style.width = (widths[j] || MIN_WIDTH) + 'px';
       }
     }
     table.classList.add(SIZED_CLASS);
