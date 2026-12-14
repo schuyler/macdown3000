@@ -10,7 +10,7 @@ jobs:
     name: Run Unit Tests
     strategy:
       matrix:
-        os: [macos-14, macos-26]
+        os: [macos-15, macos-26]
       fail-fast: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -22,6 +22,9 @@ jobs:
       uses: actions/checkout@v4
       with:
         submodules: recursive
+
+    - name: Test build number script on a plist without version keys
+      run: bash Tools/test_update_build_number.sh
 
     - name: Setup MacDown build environment
       uses: ./.github/actions/setup-macdown
@@ -73,3 +76,19 @@ jobs:
           DerivedData/Logs/Test/
           xcodebuild.log
         retention-days: 7
+
+  appcast-script:
+    name: Appcast Script Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    # Stdlib only, and sign_update is stubbed, so this needs no Xcode, no
+    # CocoaPods and no macOS. The tests that pin appcast element names against
+    # the Sparkle framework binary skip when the pod is absent, as it is here.
+    - name: Run appcast script tests
+      run: python3 Tools/test_update_appcast.py

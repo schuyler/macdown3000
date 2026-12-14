@@ -96,6 +96,46 @@ NS_INLINE NSString *MPEditorPreferenceKeyWithValueKey(NSString *key)
     return [NSString stringWithFormat:@"editor%@%@", first, rest];
 }
 
+NS_INLINE NSString *MPPreviewResourceHTML(NSString *html)
+{
+    if (!html.length)
+        return nil;
+
+    NSRange start = [html rangeOfString:@"<head>"];
+    if (start.location == NSNotFound)
+        return nil;
+
+    NSRange searchRange = NSMakeRange(NSMaxRange(start),
+                                      html.length - NSMaxRange(start));
+    NSRange end = [html rangeOfString:@"</head>"
+                              options:0
+                                range:searchRange];
+    if (end.location == NSNotFound)
+        return nil;
+
+    NSMutableString *resources = [[html substringWithRange:NSMakeRange(
+        start.location, NSMaxRange(end) - start.location)] mutableCopy];
+
+    // The default template places linked and embedded scripts at the end of
+    // <body>, so the head alone is not a complete resource signature.
+    static NSRegularExpression *scriptRegex = nil;
+    static dispatch_once_t token;
+    dispatch_once(&token, ^{
+        scriptRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"<script\\b[^>]*>.*?</script>"
+                    options:(NSRegularExpressionCaseInsensitive |
+                             NSRegularExpressionDotMatchesLineSeparators)
+                      error:NULL];
+    });
+    NSRange fullRange = NSMakeRange(0, html.length);
+    for (NSTextCheckingResult *match in
+         [scriptRegex matchesInString:html options:0 range:fullRange])
+    {
+        [resources appendString:[html substringWithRange:match.range]];
+    }
+    return resources;
+}
+
 NS_INLINE NSDictionary *MPEditorKeysToObserve()
 {
     static NSDictionary *keys = nil;
@@ -241,6 +281,8 @@ NS_INLINE NSColor *MPGetWebViewBackgroundColor(WebView *webview)
         flags |= HOEDOWN_HTML_HARD_WRAP;
     if (self.htmlCodeBlockAccessory == MPCodeBlockAccessoryCustom)
         flags |= HOEDOWN_HTML_BLOCKCODE_INFORMATION;
+    if (self.htmlHideHorizontalRules)
+        flags |= HOEDOWN_HTML_HIDE_HORIZONTAL_RULES;
     return flags;
 }
 @end
@@ -312,6 +354,9 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
 @property (strong) MPRenderer *renderer;
 @property CGFloat previousSplitRatio;
 @property CGFloat lastNonCollapsedRatio;
+// Issue #649: whether the preview was visible at the last split-view resize,
+// so a divider drag that brings a collapsed preview back can re-render it.
+@property BOOL previewVisibleAtLastResize;
 @property BOOL manualRender;
 @property BOOL printing;
 // Issue #504: Single-slot stash so the shared print-completion callback
@@ -323,8 +368,7 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
 @property (strong) NSURL *pdfExportURL;
 @property BOOL isPreviewReady;
 @property (strong) NSURL *currentBaseUrl;
-@property (copy) NSString *currentStyleName;
-@property (copy) NSString *currentHighlightingThemeName;
+@property (copy) NSString *currentPreviewResourceHTML;
 @property CGFloat lastPreviewScrollTop;
 @property (nonatomic, readonly) BOOL needsHtml;
 @property (nonatomic) NSUInteger totalWords;
@@ -422,6 +466,7 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
       alignedEditorYs:(NSArray<NSNumber *> **)outEditorYs
      alignedPreviewYs:(NSArray<NSNumber *> **)outPreviewYs;
 - (void)invokeRenderCompletionHandlers;
+- (void)invokeRenderCompletionHandlersAfterTypesetting;
 - (void)willStartPreviewLiveScroll:(NSNotification *)notification;
 - (void)didEndPreviewLiveScroll:(NSNotification *)notification;
 // Commit 6 (gaps 1+3): layout-change sync
@@ -504,12 +549,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         // This closes the stuck-ownership gap on the full-reload path: if reloadFromLoadedString
         // set ownership to Editor, this handler restores quiescent state after rendering
         // completes, allowing forward sync to resume on the next user-initiated scroll.
-        // Placed before invokeRenderCompletionHandlers so completion handlers see reset state.
         strongObj.scrollOwner = MPScrollOwnerNeither;
-
-        // Issue #16: Invoke deferred operation handlers after render completes
-        // (This is called for MathJax rendering completion path)
-        [strongObj invokeRenderCompletionHandlers];
     };
 }
 
@@ -569,7 +609,10 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
 - (NSString *)markdown
 {
-    return self.editor.string;
+    // Issue #586: text read before the editor exists (a reopened untitled
+    // draft, for example) waits in loadedString until the block queued in
+    // -windowControllerDidLoadNib: applies it, which clears loadedString.
+    return self.loadedString ?: self.editor.string;
 }
 
 - (void)setMarkdown:(NSString *)markdown
@@ -587,14 +630,27 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     return self.windowForSheet.toolbar.visible;
 }
 
+// Issue #649: NSSplitView collapses a subview by hiding it and keeping its
+// frame, so a pane is visible only if it is not hidden, not collapsed, and at
+// least a point wide.
+- (BOOL)isSplitPaneVisible:(NSView *)pane
+{
+    if (pane.hidden)
+        return NO;
+    NSSplitView *splitView = self.splitView;
+    if (pane.superview == splitView && [splitView isSubviewCollapsed:pane])
+        return NO;
+    return pane.frame.size.width >= 1.0;
+}
+
 - (BOOL)previewVisible
 {
-    return (self.preview.frame.size.width != 0.0);
+    return [self isSplitPaneVisible:self.preview];
 }
 
 - (BOOL)editorVisible
 {
-    return (self.editorContainer.frame.size.width != 0.0);
+    return [self isSplitPaneVisible:self.editorContainer];
 }
 
 - (BOOL)needsHtml
@@ -736,6 +792,11 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     self.renderer = [[MPRenderer alloc] init];
     self.renderer.dataSource = self;
     self.renderer.delegate = self;
+    // Issue #21: rendererFlags is pushed rather than pulled from the
+    // delegate, and -userDefaultsDidChange: only pushes it on a defaults change.
+    // Seed it here so the first render honours the current preferences.
+    self.renderer.rendererFlags = self.preferences.rendererFlags;
+    self.previewVisibleAtLastResize = self.previewVisible;
 
     [self registerSharedPreferenceObservers];
     for (NSString *key in MPEditorKeysToObserve())
@@ -758,6 +819,23 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     [center addObserver:self selector:@selector(editorSelectionDidChange:)
                    name:NSTextViewDidChangeSelectionNotification
                  object:self.editor];
+    // The editor is not editable while its pane is hidden (see
+    // -splitViewDidResizeSubviews:). An undo or redo replayed through a text
+    // view that is not editable is refused and dropped, so the editor takes
+    // changes for as long as one runs.
+    NSUndoManager *undoManager = self.undoManager;
+    [center addObserver:self selector:@selector(undoManagerWillUndoOrRedo:)
+                   name:NSUndoManagerWillUndoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerWillUndoOrRedo:)
+                   name:NSUndoManagerWillRedoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerDidUndoOrRedo:)
+                   name:NSUndoManagerDidUndoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerDidUndoOrRedo:)
+                   name:NSUndoManagerDidRedoChangeNotification
+                 object:undoManager];
     // Issue #320: Use block-based observer with mainQueue to guarantee
     // main-thread delivery of NSUserDefaultsDidChangeNotification.
     __weak typeof(self) weakSelf = self;
@@ -1290,7 +1368,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     // Prevent save dialog on an unnamed, empty document. The file will still
     // show as modified (because it is), but no save dialog will be presented
     // when the user closes it.
-    if (!self.presentedItemURL && !self.editor.string.length)
+    if (!self.presentedItemURL && !self.markdown.length)
         return NO;
     return [super isDocumentEdited];
 }
@@ -1312,7 +1390,12 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
         if (end && ![newline characterIsMember:[text characterAtIndex:end - 1]])
         {
             NSRange selection = self.editor.selectedRange;
+            // The editor is not editable while its pane is hidden (see
+            // -splitViewDidResizeSubviews:), and would refuse the insert.
+            BOOL editable = self.editor.editable;
+            self.editor.editable = YES;
             [self.editor insertText:@"\n" replacementRange:NSMakeRange(end, 0)];
+            self.editor.editable = editable;
             self.editor.selectedRange = selection;
         }
     }
@@ -1404,7 +1487,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
 - (NSData *)dataOfType:(NSString *)typeName error:(NSError **)outError
 {
-    return [self.editor.string dataUsingEncoding:NSUTF8StringEncoding];
+    return [self.markdown dataUsingEncoding:NSUTF8StringEncoding];
 }
 
 - (BOOL)readFromData:(NSData *)data ofType:(NSString *)typeName
@@ -1555,7 +1638,11 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     else if (action == @selector(togglePreviewPane:))
     {
         NSMenuItem *it = ((NSMenuItem *)item);
-        it.hidden = (!self.previewVisible && self.previousSplitRatio < 0.0);
+        // Issue #649: hidden only when neither pane shows and there is no
+        // ratio to restore. A pane collapsed in a restored layout leaves
+        // previousSplitRatio unset, and Restore must still be offered.
+        it.hidden = (!self.previewVisible && !self.editorVisible
+                     && self.previousSplitRatio < 0.0);
         it.title = self.previewVisible ?
             NSLocalizedString(@"Hide Preview Pane",
                               @"Toggle preview pane menu item") :
@@ -1572,7 +1659,8 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     else if (action == @selector(toggleEditorPane:))
     {
         NSMenuItem *it = ((NSMenuItem *)item);
-        it.hidden = (!self.editorVisible && self.previousSplitRatio < 0.0);
+        it.hidden = (!self.editorVisible && !self.previewVisible
+                     && self.previousSplitRatio < 0.0);
         it.title = self.editorVisible ?
             NSLocalizedString(@"Hide Editor Pane",
                               @"Toggle editor pane menu item") :
@@ -1623,6 +1711,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 {
     [self redrawDivider];
     self.editor.editable = self.editorVisible;
+    [self renderIfPreviewBecameVisible];
     // Issue #377: Track divider-drag collapses. When the ratio transitions from
     // a non-collapsed value to 0 or 1, save the pre-collapse ratio to
     // previousSplitRatio so the menu item remains visible (not hidden).
@@ -1890,8 +1979,11 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
     self.renderToWebPending = NO;
 
-    // Issue #16: Invoke deferred operation handlers after render completes
-    [self invokeRenderCompletionHandlers];
+    // Issue #16: Invoke deferred operation handlers after render completes.
+    // Only the main frame counts: a subframe finishes before the main frame's
+    // own resources have loaded.
+    if (frame == sender.mainFrame)
+        [self invokeRenderCompletionHandlersAfterTypesetting];
 
     // Re-apply the preview pane page-size multiplier. WebKit resets the
     // multiplier when a new document loads, so each finished mainFrame load
@@ -2155,19 +2247,28 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
         [self.resourceWatcherSet updateWatchedPaths:paths];
     }
 
-    // Check if CSS style or highlighting theme has changed.
-    // If either changed, we must do a full reload to update <head> with new CSS links.
-    NSString *newStyleName = self.preferences.htmlStyleName;
-    NSString *newHighlightingTheme = self.preferences.htmlHighlightingThemeName;
-    BOOL stylesChanged = !MPAreNilableStringsEqual(self.currentStyleName, newStyleName) ||
-                         !MPAreNilableStringsEqual(self.currentHighlightingThemeName, newHighlightingTheme);
+    // Body-only replacement preserves scroll position, but it also preserves
+    // every script and stylesheet from the previous page. Compare the generated
+    // head plus script tags so newly required Prism language components (and any
+    // other page resource) trigger a full load. This matters during initial open when
+    // an empty render can finish before the render containing the file's fenced
+    // code blocks. Related to GitHub issue #594.
+    NSString *newPreviewResourceHTML = MPPreviewResourceHTML(html);
+    BOOL resourcesChanged =
+        !MPAreNilableStringsEqual(self.currentPreviewResourceHTML,
+                                  newPreviewResourceHTML);
 
     // Try DOM replacement to preserve scroll position.
     // MathJax re-typesetting is handled via MathJax.Hub.Queue, which serializes
     // the async typesetting correctly. Scroll is restored after typesetting completes.
-    // Skip DOM replacement if styles changed, since <head> CSS links need updating.
+    // Skip DOM replacement if generated page resources changed.
     // Related to issue #325.
-    if (self.isPreviewReady && [self.currentBaseUrl isEqualTo:baseUrl] && !stylesChanged)
+    // Issue #16: Also skip it while -performAfterRender: handlers are waiting.
+    // They are invoked when a full load finishes, which is after the page's
+    // images and other resources have loaded.
+    BOOL handlersWaiting = self.renderCompletionHandlers.count > 0;
+    if (self.isPreviewReady && [self.currentBaseUrl isEqualTo:baseUrl]
+            && !resourcesChanged && !handlersWaiting)
     {
         DOMDocument *doc = self.preview.mainFrame.DOMDocument;
         DOMNodeList *bodyNodes = [doc getElementsByTagName:@"body"];
@@ -2295,8 +2396,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     // takes effect.
     [self applyPreviewZoom];
     self.currentBaseUrl = baseUrl;
-    self.currentStyleName = newStyleName;
-    self.currentHighlightingThemeName = newHighlightingTheme;
+    self.currentPreviewResourceHTML = newPreviewResourceHTML;
 }
 
 - (NSURL *)rendererBaseURL:(MPRenderer *)renderer
@@ -2381,6 +2481,24 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     _scrollOwner = MPScrollOwnerEditor;
 }
 
+- (void)undoManagerWillUndoOrRedo:(NSNotification *)notification
+{
+    self.editor.editable = YES;
+
+    // An undo or redo that raises ends without its "did" notification.
+    // Restore at the end of the event as well, so a hidden editor is not
+    // left editable past it.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf undoManagerDidUndoOrRedo:nil];
+    });
+}
+
+- (void)undoManagerDidUndoOrRedo:(NSNotification *)notification
+{
+    self.editor.editable = self.editorVisible;
+}
+
 // Issue #452: When the editor has a non-empty selection, show the selection's
 // word/character/character-no-spaces counts in the count widget; otherwise
 // revert to the document-wide totals.
@@ -2390,10 +2508,20 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     // preview's scroll position to follow it, on top of the usual viewport-based
     // sync. Runs independently of the word-count display preference below, since
     // it is unrelated to that gate.
-    if (self.preferences.editorSyncScrolling && _scrollOwner == MPScrollOwnerNeither)
-    {
-        [self syncScrollersToCursor];
-    }
+    //
+    // Deferred to the end of the turn: when typing, NSTextView posts this
+    // notification before -editorTextDidChange:, which claims Editor ownership.
+    // Checking ownership here would still see Neither and scroll the preview on
+    // every keystroke.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MPDocument *strongSelf = weakSelf;
+        if (strongSelf.preferences.editorSyncScrolling
+            && strongSelf->_scrollOwner == MPScrollOwnerNeither)
+        {
+            [strongSelf syncScrollersToCursor];
+        }
+    });
 
     if (!self.preferences.editorShowWordCount)
         return;
@@ -3186,7 +3314,10 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
 - (IBAction)toggleEditorPane:(id)sender
 {
+    BOOL wasVisible = self.editorVisible;
     [self toggleSplitterCollapsingEditorPane:YES];
+    if (self.editorVisible != wasVisible)
+        self.preferences.editorStartInPreviewMode = !self.editorVisible;
 }
 
 - (IBAction)toggleAutoSave:(id)sender
@@ -3240,11 +3371,10 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     if (themePath)
         [self.renderer setTimestamp:now forResourcePath:themePath];
 
-    // Issue #318: Reset cached names so renderer:didProduceHTMLOutput:
-    // sees a "change" (nil != currentPref) and takes the full HTML reload
-    // path instead of body-only DOM replacement.
-    self.currentStyleName = nil;
-    self.currentHighlightingThemeName = nil;
+    // Issue #318: Reset the cached resource signature so
+    // renderer:didProduceHTMLOutput: sees a change and takes the full HTML
+    // reload path instead of body-only DOM replacement.
+    self.currentPreviewResourceHTML = nil;
 }
 
 /**
@@ -3298,6 +3428,53 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     }
 }
 
+/**
+ * Invokes the queued render completion handlers once the loaded preview has
+ * nothing left to typeset. Called when the main frame finishes loading.
+ */
+- (void)invokeRenderCompletionHandlersAfterTypesetting
+{
+    if (!self.renderCompletionHandlers.count)
+        return;
+    if (!self.preferences.htmlMathJax)
+    {
+        [self invokeRenderCompletionHandlers];
+        return;
+    }
+
+    // MathJax typesets after the page has loaded. Its queue runs the callback
+    // once that is done, or at once when it is idle. A page without MathJax
+    // has nothing to wait for.
+    __weak MPDocument *weakSelf = self;
+    JSContext *context = self.preview.mainFrame.javaScriptContext;
+    context[@"window"][@"__macdownRenderDone"] = ^{
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            [weakSelf invokeRenderCompletionHandlers];
+        }];
+    };
+    [context evaluateScript:
+        @"(function(){"
+        @"  var done = window.__macdownRenderDone;"
+        @"  delete window.__macdownRenderDone;"
+        @"  if(window.MathJax&&MathJax.Hub){"
+        @"    MathJax.Hub.Queue(function(){done();});"
+        @"  } else {"
+        @"    done();"
+        @"  }"
+        @"})();"];
+}
+
+// Issue #649: the preview is not rendered while it is collapsed, so render it
+// when it comes back, including by a divider drag.
+- (void)renderIfPreviewBecameVisible
+{
+    BOOL visible = self.previewVisible;
+    if (visible && !self.previewVisibleAtLastResize
+            && !self.preferences.markdownManualRender)
+        [self.renderer parseAndRenderNow];
+    self.previewVisibleAtLastResize = visible;
+}
+
 - (void)toggleSplitterCollapsingEditorPane:(BOOL)forEditorPane
 {
     BOOL isVisible = forEditorPane ? self.editorVisible : self.previewVisible;
@@ -3327,9 +3504,9 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     }
     else
     {
-        // We have an inconsistency here, let's just go back to 0.5,
-        // otherwise nothing will happen
-        if (self.previousSplitRatio < 0.0)
+        // Issue #649: with no saved ratio, or one that would bring the pane
+        // back as a sliver, restore an even split.
+        if (self.previousSplitRatio < 0.1 || self.previousSplitRatio > 0.9)
             self.previousSplitRatio = 0.5;
 
         [self setSplitViewDividerLocation:self.previousSplitRatio];
@@ -4489,6 +4666,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     }
 
     [self setupEditor:NSStringFromSelector(@selector(editorHorizontalInset))];
+    self.previewVisibleAtLastResize = self.previewVisible;
 }
 
 - (NSString *)presumedFileName
@@ -4790,56 +4968,90 @@ to link outside that scope.", \
     if (index < 0)
         return;
 
+    NSString *markdown = self.editor.string;
     NSString *newMarkdown = [MPDocument toggleCheckboxAtIndex:(NSUInteger)index
-                                                   inMarkdown:self.editor.string];
-    if (![newMarkdown isEqualToString:self.editor.string])
+                                                   inMarkdown:markdown];
+
+    // A toggle replaces one character, the checkbox's state. Find it.
+    NSUInteger location = 0;
+    while (location < markdown.length
+           && [markdown characterAtIndex:location]
+               == [newMarkdown characterAtIndex:location])
     {
-        // Preserve cursor position
-        NSRange selectedRange = self.editor.selectedRange;
-
-        // Replace the editor content
-        [self.editor.textStorage beginEditing];
-        [self.editor.textStorage replaceCharactersInRange:NSMakeRange(0, self.editor.string.length)
-                                               withString:newMarkdown];
-        [self.editor.textStorage endEditing];
-
-        // Issue #376: replaceCharactersInRange:withString: leaves the inserted
-        // text carrying character 0's attributes (e.g. a leading heading's font
-        // and color smeared across the whole document). The highlighter only
-        // re-parses on NSTextDidChangeNotification, which this direct textStorage
-        // edit deliberately does not fire ("Gap 10" below) — so re-highlight
-        // explicitly, following -reloadFromLoadedString's programmatic-swap recipe.
-        // (We intentionally skip that path's -readClearTextStylesFromTextView: a
-        // checkbox toggle leaves the font, theme, and default color unchanged, so
-        // the highlighter's clear baselines are still valid.)
-        //
-        // The full-range -clearHighlighting is load-bearing: -parseAndHighlightNow
-        // ultimately calls -applyVisibleRangeHighlighting, which clears and restyles
-        // only the on-screen range. Without a full-document clear first, the heading
-        // smear would persist on any content scrolled off-screen until it next
-        // re-entered the viewport.
-        [self.highlighter clearHighlighting];
-        [self.highlighter parseAndHighlightNow];
-
-        // Gap 10: textStorage editing doesn't fire NSTextDidChangeNotification.
-        // Mirror editorTextDidChange: — trigger render and claim ownership.
-        if (self.needsHtml)
-        {
-            [self.renderer parseAndRenderLater];
-            _scrollOwner = MPScrollOwnerEditor;
-        }
-
-        // Restore cursor position (adjust if needed)
-        if (selectedRange.location <= newMarkdown.length)
-        {
-            self.editor.selectedRange = selectedRange;
-        }
+        location++;
+    }
+    if (location < markdown.length)
+    {
+        NSRange range = NSMakeRange(location, 1);
+        [self replaceEditorCharactersInRange:range
+                                  withString:[newMarkdown
+                                                 substringWithRange:range]];
     }
 }
 
 /**
+ * Replace characters in the editor as an undoable change of the document,
+ * for an edit that does not come from the editor.
+ *
+ * The text storage is edited directly: the editor refuses changes while its
+ * pane is collapsed (-splitViewDidResizeSubviews: makes it non-editable),
+ * which is when the preview is the only way to change the document. The
+ * inverse edit goes to the document's undo manager, which is also the
+ * editor's. That registration is what marks the document edited, and what
+ * keeps the edited state in step with the text through undo and redo, so
+ * there is no -updateChangeCount: here.
+ */
+- (void)replaceEditorCharactersInRange:(NSRange)range
+                            withString:(NSString *)string
+{
+    NSTextStorage *textStorage = self.editor.textStorage;
+    if (NSMaxRange(range) > textStorage.length)
+        return;
+
+    NSString *replaced = [textStorage.string substringWithRange:range];
+    NSRange inverseRange = NSMakeRange(range.location, string.length);
+    // Typing that follows must not join the undo step of typing before
+    // this edit, which is now further down the undo stack.
+    [self.editor breakUndoCoalescing];
+    [[self.undoManager prepareWithInvocationTarget:self]
+        replaceEditorCharactersInRange:inverseRange withString:replaced];
+
+    // Preserve cursor position
+    NSRange selectedRange = self.editor.selectedRange;
+
+    [textStorage beginEditing];
+    [textStorage replaceCharactersInRange:range withString:string];
+    [textStorage endEditing];
+
+    // Issue #376: the highlighter only re-parses on
+    // NSTextDidChangeNotification, which a direct textStorage edit does not
+    // fire ("Gap 10" below), so re-highlight explicitly, following
+    // -reloadFromLoadedString's programmatic-swap recipe. (That path's
+    // -readClearTextStylesFromTextView is skipped: the edit leaves the font,
+    // theme, and default color unchanged, so the highlighter's clear
+    // baselines are still valid.)
+    [self.highlighter clearHighlighting];
+    [self.highlighter parseAndHighlightNow];
+
+    // Gap 10: textStorage editing doesn't fire NSTextDidChangeNotification.
+    // Mirror editorTextDidChange: — trigger render and claim ownership.
+    if (self.needsHtml)
+    {
+        [self.renderer parseAndRenderLater];
+        _scrollOwner = MPScrollOwnerEditor;
+    }
+
+    // Restore cursor position, if it is still inside the text
+    if (selectedRange.location <= textStorage.length)
+        self.editor.selectedRange = selectedRange;
+}
+
+/**
  * Toggle the checkbox at the specified index in the markdown source.
- * Unchecked checkboxes ([ ]) become checked ([x]), and vice versa.
+ * Unchecked checkboxes ([ ]) become checked ([x]), and vice versa. An
+ * indeterminate checkbox ([-], the partially-done state; see
+ * https://github.com/orgs/community/discussions/19199) becomes checked,
+ * matching how the platform treats a click on an indeterminate checkbox.
  * Returns the modified markdown, or the original if index is out of bounds.
  *
  * IMPORTANT: Indices are assigned in depth-first order to match hoedown's
@@ -4851,10 +5063,10 @@ to link outside that scope.", \
     if (!markdown || markdown.length == 0)
         return markdown;
 
-    // Regex pattern to match checkbox syntax: - [ ], - [x], - [X], * [ ], etc.
+    // Regex pattern to match checkbox syntax: - [ ], - [x], - [X], - [-], etc.
     NSError *error = nil;
     NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:@"^([ \\t]*)[-*+][ \\t]+\\[([ xX])\\]|^([ \\t]*)\\d+\\.[ \\t]+\\[([ xX])\\]"
+        regularExpressionWithPattern:@"^([ \\t]*)[-*+][ \\t]+\\[([ xX-])\\]|^([ \\t]*)\\d+\\.[ \\t]+\\[([ xX-])\\]"
                              options:NSRegularExpressionAnchorsMatchLines
                                error:&error];
 
@@ -4960,11 +5172,12 @@ to link outside that scope.", \
     NSRange checkboxContentRange = [target[@"contentRange"] rangeValue];
 
     NSString *currentState = [markdown substringWithRange:checkboxContentRange];
-    NSString *newState;
-    if ([currentState isEqualToString:@" "])
-        newState = @"x";
-    else
-        newState = @" ";
+    // Open (" ") and indeterminate ("-") both resolve to done on a click, the
+    // way clicking an indeterminate checkbox behaves on macOS; "x"/"X" go
+    // back to open.
+    BOOL isOpen = [currentState isEqualToString:@"x"] ||
+                  [currentState isEqualToString:@"X"];
+    NSString *newState = isOpen ? @" " : @"x";
 
     NSMutableString *result = [markdown mutableCopy];
     [result replaceCharactersInRange:checkboxContentRange withString:newState];
@@ -5181,6 +5394,7 @@ to link outside that scope.", \
         return;
 
     // Read the new content
+    NSString *previousText = [self.markdown copy];
     if (![self readFromData:data ofType:self.fileType error:&error])
         return;
 
@@ -5192,6 +5406,12 @@ to link outside that scope.", \
 
     // Clear the dirty state since we just loaded fresh content
     [self updateChangeCount:NSChangeCleared];
+
+    // The undo and redo stacks hold ranges into the text that was replaced,
+    // so start a fresh history, as -revertToContentsOfURL:ofType:error:
+    // does. A file rewritten with the same text keeps its history.
+    if (![self.markdown isEqualToString:previousText])
+        [self.undoManager removeAllActions];
 
     // Restart file watching (descriptor may have become stale)
     [self startFileWatching];
