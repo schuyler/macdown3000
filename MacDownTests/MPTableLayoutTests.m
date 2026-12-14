@@ -148,6 +148,28 @@ static NSString * const kMPTableHarness =
     @"    widen: function (column, dx) {\n"
     @"      drag(t(0), column, dx);\n"
     @"      return geometry(t(0));\n"
+    @"    },\n"
+    @"    // #727: drag `column` and report another column's header width.\n"
+    @"    otherColumnAfterDrag: function (column, other, dx) {\n"
+    @"      var before = snapshot(t(0), 0, other);\n"
+    @"      drag(t(0), column, dx);\n"
+    @"      return { before: before, after: snapshot(t(0), 0, other) };\n"
+    @"    },\n"
+    @"    // #730: drag a column of t(0) and lay it out beside its undragged\n"
+    @"    // twin t(1).\n"
+    @"    dragBesideTwin: function (column, dx) {\n"
+    @"      drag(t(0), column, dx);\n"
+    @"      function layout(table) {\n"
+    @"        var widths = [];\n"
+    @"        for (var i = 0; i < table.rows[0].cells.length; i++) {\n"
+    @"          widths.push(Math.round(cell(table, 0, i).getBoundingClientRect().width));\n"
+    @"        }\n"
+    @"        return { width: Math.round(table.getBoundingClientRect().width),\n"
+    @"                 tableLayout: getComputedStyle(table).tableLayout,\n"
+    @"                 cellWidths: widths.join(','),\n"
+    @"                 macdownClasses: state(table).macdownClasses };\n"
+    @"      }\n"
+    @"      return { dragged: layout(t(0)), undragged: layout(t(1)) };\n"
     @"    }\n"
     @"  };\n"
     @"})();\n";
@@ -250,6 +272,12 @@ static NSString *MPHeaderTable(void)
 // preview template does, then installs the harness.
 - (void)loadBody:(NSString *)body
 {
+    [self loadBody:body mediaStyle:nil];
+}
+
+// A media style takes effect only when set before the page loads.
+- (void)loadBody:(NSString *)body mediaStyle:(NSString *)mediaStyle
+{
     NSBundle *bundle = [NSBundle mainBundle];
     NSURL *themeURL = [bundle URLForResource:@"GitHub2" withExtension:@"css"
                                 subdirectory:@"Styles"];
@@ -267,6 +295,7 @@ static NSString *MPHeaderTable(void)
     self.webView = [[WebView alloc]
         initWithFrame:NSMakeRect(0, 0, kMPTablePaneWidth, 600)];
     self.window.contentView = self.webView;
+    self.webView.mediaStyle = mediaStyle;
 
     NSString *html = [NSString stringWithFormat:
         @"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
@@ -510,6 +539,53 @@ static NSString *MPPreviewStateDescription(NSDictionary *state)
                          @"The document does not scroll sideways: %@", g);
     XCTAssertEqualObjects(g[@"parentIsBody"], @YES,
                           @"The table was wrapped: %@", g);
+}
+
+
+#pragma mark - #727: a drag leaves other columns alone
+
+- (void)testDragLeavesNarrowColumnAtAutoWidth
+{
+    [self loadBody:MPTableHTML(@[@"#", @"Name"], @[@[@"1", @"Alice"]])];
+    NSDictionary *r = [self evaluate:@"__mdt.otherColumnAfterDrag(1, 0, 60)"];
+    XCTAssertLessThan([r[@"before"][@"width"] doubleValue], 48.0,
+                      @"The # column is not narrower than the minimum, so "
+                       "this test cannot fail: %@", r);
+    XCTAssertEqualWithAccuracy([r[@"after"][@"width"] doubleValue],
+                               [r[@"before"][@"width"] doubleValue], 1.0,
+                               @"Dragging Name changed the # column: %@", r);
+}
+
+
+#pragma mark - #730: a dragged table prints like an undragged one
+
+- (void)assertDraggedTablePrintsLikeUndragged:(NSString *)table
+{
+    [self loadBody:[table stringByAppendingString:table]
+        mediaStyle:@"print"];
+    NSDictionary *r = [self evaluate:@"__mdt.dragBesideTwin(1, 60)"];
+    XCTAssertEqualObjects(r[@"dragged"][@"macdownClasses"],
+                          @"macdown-table-sized",
+                          @"The drag did not size the table: %@", r);
+    XCTAssertEqualObjects(r[@"dragged"][@"width"], r[@"undragged"][@"width"],
+                          @"%@", r);
+    XCTAssertEqualObjects(r[@"dragged"][@"tableLayout"],
+                          r[@"undragged"][@"tableLayout"], @"%@", r);
+    XCTAssertEqualObjects(r[@"dragged"][@"cellWidths"],
+                          r[@"undragged"][@"cellWidths"], @"%@", r);
+}
+
+- (void)testDraggedProseTablePrintsLikeUndragged
+{
+    [self assertDraggedTablePrintsLikeUndragged:MPProseTable()];
+}
+
+- (void)testDraggedCodeTablePrintsLikeUndragged
+{
+    [self assertDraggedTablePrintsLikeUndragged:
+        MPTableHTML(@[@"#", @"Path"],
+            @[@[@"1", @"<code>/usr/local/share/some/really/long/path/"
+                       "without/break/opportunities/config.yaml</code>"]])];
 }
 
 @end
