@@ -10,6 +10,7 @@
 #import "MPFileWatcher.h"
 
 @interface MPResourceWatcherSet ()
+@property (copy) NSSet<NSString *> *requestedPaths;
 @property (strong) NSMutableDictionary<NSString *, MPFileWatcher *> *watchers;
 @end
 
@@ -35,6 +36,7 @@
 
 - (NSSet<NSString *> *)updateWatchedPaths:(NSSet<NSString *> *)paths
 {
+    self.requestedPaths = [paths copy];
     NSSet *currentPaths = [NSSet setWithArray:self.watchers.allKeys];
 
     // Remove watchers for paths no longer referenced
@@ -64,7 +66,8 @@
     // Skip paths that cannot receive vnode watchers (nil/empty or on a remote
     // volume) before constructing a watcher, mirroring the guard in
     // -[MPDocument startFileWatching]. Related to #478.
-    if (![MPFileWatcher canWatchPath:path])
+    if (![self.requestedPaths containsObject:path] || self.watchers[path]
+            || ![MPFileWatcher canWatchPath:path])
         return NO;
 
     __weak MPResourceWatcherSet *weakSelf = self;
@@ -108,6 +111,7 @@
 
 - (void)stopAll
 {
+    self.requestedPaths = [NSSet set];
     for (MPFileWatcher *watcher in self.watchers.allValues)
         [watcher stopWatching];
     [self.watchers removeAllObjects];
