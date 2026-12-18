@@ -9,8 +9,11 @@
 #import <XCTest/XCTest.h>
 #import <WebKit/WebKit.h>
 #import "MPDocument.h"
+#import "MPDocumentWindowTestSupport.h"
 #import "MPDocumentSplitView.h"
+#import "MPEditorView.h"
 #import "MPPreferences.h"
+#import "MPRenderer.h"
 
 #pragma mark - Testing Category
 
@@ -18,12 +21,31 @@
 @property (weak) MPDocumentSplitView *splitView;
 @property (weak) NSView *editorContainer;
 @property (weak) WebView *preview;
+@property (weak) MPEditorView *editor;
 @property CGFloat previousSplitRatio;
 @property CGFloat lastNonCollapsedRatio;
+@property (strong) MPRenderer *renderer;
+@property BOOL previewVisibleAtLastResize;
+- (void)splitViewDidResizeSubviews:(NSNotification *)notification;
 - (IBAction)toggleEditorPane:(id)sender;
 - (IBAction)togglePreviewPane:(id)sender;
+- (IBAction)insertTable:(id)sender;
 - (void)applyEditorStartInPreviewModePreference;
 - (void)setupEditor:(NSString *)changedKey;
+- (void)setSplitViewDividerLocation:(CGFloat)ratio;
+@end
+
+#pragma mark - Spy Renderer
+
+@interface MP649SpyRenderer : MPRenderer
+@property (nonatomic) BOOL parseAndRenderNowCalled;
+@end
+
+@implementation MP649SpyRenderer
+- (void)parseAndRenderNow
+{
+    self.parseAndRenderNowCalled = YES;
+}
 @end
 
 #pragma mark - Mock Menu Item
@@ -44,6 +66,7 @@
 @interface MPPaneToggleTests : XCTestCase
 @property (strong) MPDocument *document;
 @property BOOL originalStartInPreviewMode;
+@property BOOL originalEditorOnRight;
 @end
 
 
@@ -54,7 +77,9 @@
     [super setUp];
     MPPreferences *preferences = [MPPreferences sharedInstance];
     self.originalStartInPreviewMode = preferences.editorStartInPreviewMode;
+    self.originalEditorOnRight = preferences.editorOnRight;
     preferences.editorStartInPreviewMode = NO;
+    preferences.editorOnRight = NO;
     self.document = [[MPDocument alloc] init];
 }
 
@@ -63,6 +88,7 @@
     self.document = nil;
     [MPPreferences sharedInstance].editorStartInPreviewMode =
         self.originalStartInPreviewMode;
+    [MPPreferences sharedInstance].editorOnRight = self.originalEditorOnRight;
     [super tearDown];
 }
 
@@ -265,18 +291,19 @@
     BOOL originalEditorOnRight = preferences.editorOnRight;
 
     @try {
-        [self.document makeWindowControllers];
+        XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                      @"no document window can be loaded here");
+        XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                      @"a loaded document window shows both panes");
 
-        if (!self.document.editorVisible || !self.document.previewVisible) {
-            NSLog(@"Skipping testStartInPreviewModeRestoresPreviewFromEditorOnlyLayout - panes not initialized");
-            return;
-        }
+        // Build the editor-only layout: editor on the left, preview collapsed.
+        preferences.editorOnRight = NO;
+        [self.document setSplitViewDividerLocation:1.0];
+        self.document.previousSplitRatio = -1.0;
+        XCTAssertTrue(self.document.editorVisible && !self.document.previewVisible,
+                      @"Precondition: the layout is editor-only");
 
         preferences.editorStartInPreviewMode = YES;
-        preferences.editorOnRight = NO;
-        CGFloat oldRatio = self.document.splitView.dividerLocation;
-        self.document.previousSplitRatio = -1.0;
-
         [self.document applyEditorStartInPreviewModePreference];
 
         XCTAssertFalse(self.document.editorVisible,
@@ -285,8 +312,8 @@
                       @"Startup preview mode should make the preview visible");
         XCTAssertEqualWithAccuracy(self.document.splitView.dividerLocation, 0.0, 0.001,
                                    @"Startup preview mode should collapse the divider to the preview-only edge");
-        XCTAssertGreaterThan(oldRatio, 0.0,
-                             @"The precondition for this test is a visible editor split");
+        XCTAssertEqualWithAccuracy(self.document.previousSplitRatio, 0.5, 0.001,
+                                   @"Startup preview mode from an editor-only layout should save the default split ratio");
     }
     @finally {
         preferences.editorStartInPreviewMode = originalStartInPreviewMode;
@@ -371,12 +398,10 @@
  */
 - (void)testValidateReturnYesWhenBothPanesVisible
 {
-    [self.document makeWindowControllers];
-
-    if (!self.document.editorVisible || !self.document.previewVisible) {
-        NSLog(@"Skipping testValidateReturnYesWhenBothPanesVisible - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     MockMenuItem *editorItem = [[MockMenuItem alloc] initWithTitle:@"Test"
                                                             action:@selector(toggleEditorPane:)
@@ -401,28 +426,13 @@
  */
 - (void)testHideEditorMenuDisabledWhenOnlyEditorVisible
 {
-    [self.document makeWindowControllers];
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
-    // First, hide the preview pane so only editor is visible
-    // In initial state, both panes should be visible
-    // After hiding preview, only editor should be visible
-
-    // Get initial state
-    BOOL initialEditorVisible = self.document.editorVisible;
-    BOOL initialPreviewVisible = self.document.previewVisible;
-
-    // Skip if we can't get proper initial state (headless without display)
-    if (!initialEditorVisible && !initialPreviewVisible) {
-        // In headless mode, we can't properly test this
-        // Log and skip
-        NSLog(@"Skipping testHideEditorMenuDisabledWhenOnlyEditorVisible - headless mode");
-        return;
-    }
-
-    // Hide preview pane
-    if (initialPreviewVisible) {
-        [self.document togglePreviewPane:nil];
-    }
+    // Hide preview pane so only editor is visible
+    [self.document togglePreviewPane:nil];
 
     // Now only editor should be visible
     BOOL editorVisibleAfterHidePreview = self.document.editorVisible;
@@ -450,22 +460,13 @@
  */
 - (void)testHidePreviewMenuDisabledWhenOnlyPreviewVisible
 {
-    [self.document makeWindowControllers];
-
-    // Get initial state
-    BOOL initialEditorVisible = self.document.editorVisible;
-    BOOL initialPreviewVisible = self.document.previewVisible;
-
-    // Skip if we can't get proper initial state (headless without display)
-    if (!initialEditorVisible && !initialPreviewVisible) {
-        NSLog(@"Skipping testHidePreviewMenuDisabledWhenOnlyPreviewVisible - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide editor pane so only preview is visible
-    if (initialEditorVisible) {
-        [self.document toggleEditorPane:nil];
-    }
+    [self.document toggleEditorPane:nil];
 
     // Now only preview should be visible
     BOOL editorVisibleAfterHideEditor = self.document.editorVisible;
@@ -492,20 +493,13 @@
  */
 - (void)testToggleEditorIsNoOpWhenOnlyEditorVisible
 {
-    [self.document makeWindowControllers];
-
-    BOOL initialEditorVisible = self.document.editorVisible;
-    BOOL initialPreviewVisible = self.document.previewVisible;
-
-    if (!initialEditorVisible && !initialPreviewVisible) {
-        NSLog(@"Skipping testToggleEditorIsNoOpWhenOnlyEditorVisible - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide preview so only editor is visible
-    if (initialPreviewVisible) {
-        [self.document togglePreviewPane:nil];
-    }
+    [self.document togglePreviewPane:nil];
 
     XCTAssertTrue(self.document.editorVisible, @"Editor should be visible");
     XCTAssertFalse(self.document.previewVisible, @"Preview should be hidden");
@@ -524,20 +518,13 @@
  */
 - (void)testTogglePreviewIsNoOpWhenOnlyPreviewVisible
 {
-    [self.document makeWindowControllers];
-
-    BOOL initialEditorVisible = self.document.editorVisible;
-    BOOL initialPreviewVisible = self.document.previewVisible;
-
-    if (!initialEditorVisible && !initialPreviewVisible) {
-        NSLog(@"Skipping testTogglePreviewIsNoOpWhenOnlyPreviewVisible - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide editor so only preview is visible
-    if (initialEditorVisible) {
-        [self.document toggleEditorPane:nil];
-    }
+    [self.document toggleEditorPane:nil];
 
     XCTAssertFalse(self.document.editorVisible, @"Editor should be hidden");
     XCTAssertTrue(self.document.previewVisible, @"Preview should be visible");
@@ -559,23 +546,15 @@
  */
 - (void)testRestoreEditorAlwaysWorks
 {
-    [self.document makeWindowControllers];
-
-    BOOL initialEditorVisible = self.document.editorVisible;
-
-    if (!initialEditorVisible) {
-        NSLog(@"Skipping testRestoreEditorAlwaysWorks - editor not visible initially");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide editor
     [self.document toggleEditorPane:nil];
-
-    // Skip if toggle had no effect (headless)
-    if (self.document.editorVisible) {
-        NSLog(@"Skipping testRestoreEditorAlwaysWorks - toggle had no effect");
-        return;
-    }
+    XCTAssertFalse(self.document.editorVisible,
+                   @"Hiding the editor should collapse it");
 
     // Restore editor - this should always work
     [self.document toggleEditorPane:nil];
@@ -590,23 +569,15 @@
  */
 - (void)testRestorePreviewAlwaysWorks
 {
-    [self.document makeWindowControllers];
-
-    BOOL initialPreviewVisible = self.document.previewVisible;
-
-    if (!initialPreviewVisible) {
-        NSLog(@"Skipping testRestorePreviewAlwaysWorks - preview not visible initially");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide preview
     [self.document togglePreviewPane:nil];
-
-    // Skip if toggle had no effect (headless)
-    if (self.document.previewVisible) {
-        NSLog(@"Skipping testRestorePreviewAlwaysWorks - toggle had no effect");
-        return;
-    }
+    XCTAssertFalse(self.document.previewVisible,
+                   @"Hiding the preview should collapse it");
 
     // Restore preview - this should always work
     [self.document togglePreviewPane:nil];
@@ -621,23 +592,15 @@
  */
 - (void)testRestoreMenuItemEnabledWhenPaneHidden
 {
-    [self.document makeWindowControllers];
-
-    BOOL initialEditorVisible = self.document.editorVisible;
-
-    if (!initialEditorVisible) {
-        NSLog(@"Skipping testRestoreMenuItemEnabledWhenPaneHidden - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide editor
     [self.document toggleEditorPane:nil];
-
-    // Skip if toggle had no effect
-    if (self.document.editorVisible) {
-        NSLog(@"Skipping testRestoreMenuItemEnabledWhenPaneHidden - toggle had no effect");
-        return;
-    }
+    XCTAssertFalse(self.document.editorVisible,
+                   @"Hiding the editor should collapse it");
 
     // Now editor is hidden. "Restore Editor" menu item should be ENABLED.
     MockMenuItem *item = [[MockMenuItem alloc] initWithTitle:@"Restore Editor Pane"
@@ -711,15 +674,15 @@
  */
 - (void)testEditorMenuItemNotHiddenAfterToggle
 {
-    [self.document makeWindowControllers];
-
-    if (!self.document.editorVisible || !self.document.previewVisible) {
-        NSLog(@"Skipping testEditorMenuItemNotHiddenAfterToggle - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Toggle editor pane to save a previousSplitRatio
     [self.document toggleEditorPane:nil];
+    XCTAssertGreaterThanOrEqual(self.document.previousSplitRatio, 0.0,
+                                @"Hiding the editor should save the split ratio");
 
     MockMenuItem *item = [[MockMenuItem alloc] initWithTitle:@"Restore Editor Pane"
                                                       action:@selector(toggleEditorPane:)
@@ -739,12 +702,10 @@
  */
 - (void)testEditorMenuTitleTogglesAfterHide
 {
-    [self.document makeWindowControllers];
-
-    if (!self.document.editorVisible || !self.document.previewVisible) {
-        NSLog(@"Skipping testEditorMenuTitleTogglesAfterHide - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide the editor pane
     [self.document toggleEditorPane:nil];
@@ -771,12 +732,10 @@
  */
 - (void)testEditorMenuTitleTogglesAfterRestore
 {
-    [self.document makeWindowControllers];
-
-    if (!self.document.editorVisible || !self.document.previewVisible) {
-        NSLog(@"Skipping testEditorMenuTitleTogglesAfterRestore - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     // Hide and then restore the editor pane
     [self.document toggleEditorPane:nil];
@@ -899,22 +858,23 @@
  */
 - (void)testPreviousSplitRatioSetOnDividerDragCollapse
 {
-    [self.document makeWindowControllers];
-
-    if (!self.document.editorVisible || !self.document.previewVisible) {
-        NSLog(@"Skipping testPreviousSplitRatioSetOnDividerDragCollapse - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     MPDocumentSplitView *splitView = self.document.splitView;
-    if (!splitView) {
-        NSLog(@"Skipping testPreviousSplitRatioSetOnDividerDragCollapse - no split view");
-        return;
-    }
+    XCTAssertNotNil(splitView, @"A loaded document window has a split view");
 
     // Verify initial state: previousSplitRatio should be -1.0 (sentinel)
     XCTAssertLessThan(self.document.previousSplitRatio, 0.0,
                       @"previousSplitRatio should start at sentinel value (-1.0)");
+
+    // Post the notification at the loaded (non-collapsed) split first, as the
+    // start of a real drag does, so the document records the last open ratio.
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:NSSplitViewDidResizeSubviewsNotification
+                      object:splitView];
 
     // Simulate a divider drag by manually collapsing the left subview to zero width
     // and posting the resize notification (as NSSplitView does during a real drag).
@@ -946,18 +906,19 @@
  */
 - (void)testEditorMenuItemVisibleAfterDividerDragCollapse
 {
-    [self.document makeWindowControllers];
-
-    if (!self.document.editorVisible || !self.document.previewVisible) {
-        NSLog(@"Skipping testEditorMenuItemVisibleAfterDividerDragCollapse - headless mode");
-        return;
-    }
+    XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                  @"no document window can be loaded here");
+    XCTAssertTrue(self.document.editorVisible && self.document.previewVisible,
+                  @"a loaded document window shows both panes");
 
     MPDocumentSplitView *splitView = self.document.splitView;
-    if (!splitView) {
-        NSLog(@"Skipping testEditorMenuItemVisibleAfterDividerDragCollapse - no split view");
-        return;
-    }
+    XCTAssertNotNil(splitView, @"A loaded document window has a split view");
+
+    // Post the notification at the loaded (non-collapsed) split first, as the
+    // start of a real drag does, so the document records the last open ratio.
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:NSSplitViewDidResizeSubviewsNotification
+                      object:splitView];
 
     // Simulate divider drag to collapse editor (left pane)
     NSView *left = splitView.subviews[0];
@@ -978,6 +939,13 @@
 
     XCTAssertFalse(item.hidden,
                    @"Issue #377: Editor menu item should NOT be hidden after divider-drag collapse");
+    XCTAssertGreaterThanOrEqual(self.document.previousSplitRatio, 0.0,
+                                @"Issue #377: the collapse should record the previous split ratio");
+    NSString *expectedTitle = NSLocalizedString(@"Restore Editor Pane",
+                                                @"Toggle editor pane menu item");
+    XCTAssertEqualObjects(item.title, expectedTitle,
+                          @"Issue #377: Menu title should be 'Restore Editor Pane' "
+                          @"after the editor is collapsed by a divider drag");
 }
 
 - (void)testEditorOnRightMirrorsLastNonCollapsedRatio
@@ -1012,5 +980,671 @@
         [preferences synchronize];
     }
 }
+
+#pragma mark - Undo and Redo With the Editor Pane Hidden
+
+// Loads the document's window, gives the editor `text` as its starting
+// content, and makes every later change an undo step of its own. Returns NO
+// where no document window can be loaded.
+- (BOOL)loadDocumentWindowWithText:(NSString *)text
+{
+    if (!MPLoadDocumentWindow(self.document))
+        return NO;
+    // The document finishes setting up its editor and panes in a block it
+    // queues when the nib loads; let that run first.
+    __block BOOL ready = NO;
+    [[NSOperationQueue mainQueue] addOperationWithBlock:^{ ready = YES; }];
+    MPRunLoopUntil(10.0, ^BOOL{ return ready; });
+
+    self.document.editor.string = text;
+    // A test has no event loop to close the undo manager's by-event groups,
+    // so each edit below gets a group of its own.
+    self.document.undoManager.groupsByEvent = NO;
+    return YES;
+}
+
+// Types `text` at the end of the document, as one undo step.
+- (void)typeText:(NSString *)text
+{
+    MPEditorView *editor = self.document.editor;
+    NSUndoManager *undoManager = self.document.undoManager;
+    [undoManager beginUndoGrouping];
+    [editor insertText:text
+      replacementRange:NSMakeRange(editor.string.length, 0)];
+    [undoManager endUndoGrouping];
+}
+
+- (void)hideEditorPane
+{
+    [self.document toggleEditorPane:nil];
+    XCTAssertFalse(self.document.editorVisible,
+                   @"Precondition: the editor pane is hidden");
+    XCTAssertTrue(self.document.previewVisible,
+                  @"Precondition: the preview pane is showing");
+    XCTAssertFalse(self.document.editor.isEditable,
+                   @"Precondition: a hidden editor is not editable");
+}
+
+// NSDocument counts an undo manager's changes on a later pass of the run
+// loop, so wait for the edited state instead of reading it once.
+- (BOOL)waitForDocumentEdited:(BOOL)edited
+{
+    MPDocument *document = self.document;
+    return MPRunLoopUntil(5.0, ^BOOL{
+        return document.isDocumentEdited == edited;
+    });
+}
+
+// Whether typing changes the text. With its pane hidden the editor must
+// refuse it.
+- (BOOL)editorTakesTyping
+{
+    MPEditorView *editor = self.document.editor;
+    NSString *before = [editor.string copy];
+    [editor insertText:@"!" replacementRange:NSMakeRange(0, 0)];
+    return ![editor.string isEqualToString:before];
+}
+
+- (NSString *)previewText
+{
+    return [self.document.preview stringByEvaluatingJavaScriptFromString:
+        @"document.body ? document.body.innerText : ''"];
+}
+
+// Undo with the editor pane hidden takes the typing back out, leaves it
+// redoable, and leaves the document unedited, the pane hidden and the
+// editor uneditable.
+- (void)testUndoWithEditorHiddenRevertsTyping
+{
+    XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                  @"no document window can be loaded here");
+    MPDocument *document = self.document;
+    NSUndoManager *undoManager = document.undoManager;
+
+    [self typeText:@" typed"];
+    XCTAssertEqualObjects(document.editor.string, @"Before typed");
+    XCTAssertTrue([self waitForDocumentEdited:YES],
+                  @"Precondition: typing marks the document edited");
+    [self hideEditorPane];
+    XCTAssertTrue(undoManager.canUndo, @"Precondition: Undo is available");
+
+    [undoManager undo];
+
+    XCTAssertEqualObjects(document.editor.string, @"Before",
+                          @"Undo must take the typing back out");
+    XCTAssertFalse(undoManager.canUndo, @"The typing was the only step");
+    XCTAssertTrue(undoManager.canRedo, @"The undone typing must be redoable");
+    XCTAssertTrue([self waitForDocumentEdited:NO],
+                  @"The document is back at its unedited text");
+    XCTAssertFalse(document.editorVisible,
+                   @"Undo must not bring the editor pane back");
+    XCTAssertFalse(document.editor.isEditable,
+                   @"The hidden editor must be left uneditable");
+    XCTAssertFalse([self editorTakesTyping],
+                   @"The hidden editor must still refuse typing");
+}
+
+// Redo with the editor pane hidden puts undone typing back, as an edit that
+// can be undone again.
+- (void)testRedoWithEditorHiddenReappliesTyping
+{
+    XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                  @"no document window can be loaded here");
+    MPDocument *document = self.document;
+    NSUndoManager *undoManager = document.undoManager;
+
+    [self typeText:@" typed"];
+    XCTAssertTrue([self waitForDocumentEdited:YES]);
+    [undoManager undo];
+    XCTAssertEqualObjects(document.editor.string, @"Before",
+                          @"Precondition: Undo works with the pane showing");
+    XCTAssertTrue([self waitForDocumentEdited:NO]);
+    [self hideEditorPane];
+    XCTAssertTrue(undoManager.canRedo, @"Precondition: Redo is available");
+
+    [undoManager redo];
+
+    XCTAssertEqualObjects(document.editor.string, @"Before typed",
+                          @"Redo must put the typing back");
+    XCTAssertFalse(undoManager.canRedo, @"The typing was the only step");
+    XCTAssertTrue(undoManager.canUndo, @"The redone typing must be undoable");
+    XCTAssertTrue([self waitForDocumentEdited:YES],
+                  @"The document differs from its unedited text again");
+    XCTAssertFalse(document.editor.isEditable,
+                   @"The hidden editor must be left uneditable");
+    XCTAssertFalse([self editorTakesTyping],
+                   @"The hidden editor must still refuse typing");
+
+    [undoManager undo];
+    XCTAssertEqualObjects(document.editor.string, @"Before",
+                          @"The redone typing must undo again");
+    XCTAssertTrue([self waitForDocumentEdited:NO],
+                  @"The document is back at its unedited text");
+}
+
+// Each step is undone and redone in turn with the editor pane hidden,
+// whether it was typed or made by a command (Insert Table).
+- (void)testUndoAndRedoWithEditorHiddenWalkEveryStep
+{
+    XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                  @"no document window can be loaded here");
+    MPDocument *document = self.document;
+    MPEditorView *editor = document.editor;
+    NSUndoManager *undoManager = document.undoManager;
+
+    [self typeText:@" typed"];
+    editor.selectedRange = NSMakeRange(editor.string.length, 0);
+    [undoManager beginUndoGrouping];
+    [document insertTable:nil];
+    [undoManager endUndoGrouping];
+    NSString *withTable = [editor.string copy];
+    XCTAssertTrue([withTable hasPrefix:@"Before typed"]
+                  && [withTable containsString:@"| --- |"],
+                  @"Precondition: Insert Table added a table: %@", withTable);
+    [self typeText:@"last"];
+    NSString *complete = [editor.string copy];
+    XCTAssertTrue([self waitForDocumentEdited:YES]);
+    [self hideEditorPane];
+
+    [undoManager undo];
+    XCTAssertEqualObjects(editor.string, withTable);
+    [undoManager undo];
+    XCTAssertEqualObjects(editor.string, @"Before typed");
+    [undoManager undo];
+    XCTAssertEqualObjects(editor.string, @"Before");
+    XCTAssertFalse(undoManager.canUndo);
+    XCTAssertTrue([self waitForDocumentEdited:NO],
+                  @"Every step undone leaves the unedited text");
+
+    [undoManager redo];
+    XCTAssertEqualObjects(editor.string, @"Before typed");
+    [undoManager redo];
+    XCTAssertEqualObjects(editor.string, withTable);
+    [undoManager redo];
+    XCTAssertEqualObjects(editor.string, complete);
+    XCTAssertFalse(undoManager.canRedo);
+    XCTAssertTrue([self waitForDocumentEdited:YES],
+                  @"Every step redone leaves the edited text");
+}
+
+// The Edit menu's Undo and Redo travel up the responder chain from the first
+// responder to the window, which validates them against the document's undo
+// manager and sends them to it. With the editor pane hidden, an item the
+// window offers must change the text. Here the hidden editor is the first
+// responder, and an Undo or Redo must leave it so.
+- (void)testUndoAndRedoMenuActionsWithEditorHidden
+{
+    XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                  @"no document window can be loaded here");
+    MPDocument *document = self.document;
+    MPEditorView *editor = document.editor;
+    NSWindow *window = document.windowControllers.firstObject.window;
+    NSMenuItem *undoItem = [[NSMenuItem alloc] initWithTitle:@"Undo"
+                                                      action:@selector(undo:)
+                                               keyEquivalent:@""];
+    NSMenuItem *redoItem = [[NSMenuItem alloc] initWithTitle:@"Redo"
+                                                      action:@selector(redo:)
+                                               keyEquivalent:@""];
+
+    [self typeText:@" typed"];
+    [self hideEditorPane];
+    [window makeFirstResponder:editor];
+    XCTAssertEqual(window.firstResponder, editor,
+                   @"Precondition: the hidden editor is first responder");
+
+    XCTAssertTrue([window validateUserInterfaceItem:undoItem],
+                  @"The window offers Undo with the editor pane hidden");
+    XCTAssertTrue([window.firstResponder tryToPerform:@selector(undo:)
+                                                 with:undoItem]);
+    XCTAssertEqualObjects(editor.string, @"Before",
+                          @"An Undo the window offers must change the text");
+    XCTAssertEqual(window.firstResponder, editor);
+
+    XCTAssertTrue([window validateUserInterfaceItem:redoItem],
+                  @"After an Undo the window must offer Redo");
+    XCTAssertTrue([window.firstResponder tryToPerform:@selector(redo:)
+                                                 with:redoItem]);
+    XCTAssertEqualObjects(editor.string, @"Before typed",
+                          @"A Redo the window offers must change the text");
+    XCTAssertEqual(window.firstResponder, editor);
+    XCTAssertFalse([self editorTakesTyping],
+                   @"The hidden editor must still refuse typing");
+}
+
+// The preview, the only pane showing, follows an Undo and a Redo.
+- (void)testPreviewFollowsUndoAndRedoWithEditorHidden
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalManualRender = preferences.markdownManualRender;
+
+    @try
+    {
+        preferences.markdownManualRender = NO;
+        XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                      @"no document window can be loaded here");
+        NSUndoManager *undoManager = self.document.undoManager;
+
+        [self typeText:@" typed"];
+        XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{
+            return [[self previewText] containsString:@"Before typed"];
+        }), @"Precondition: the preview shows the typing");
+        [self hideEditorPane];
+
+        [undoManager undo];
+        XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{
+            NSString *shown = [self previewText];
+            return [shown containsString:@"Before"]
+                && ![shown containsString:@"typed"];
+        }), @"The preview must show the text without the typing: %@",
+            [self previewText]);
+
+        [undoManager redo];
+        XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{
+            return [[self previewText] containsString:@"Before typed"];
+        }), @"The preview must show the typing again: %@",
+            [self previewText]);
+    }
+    @finally
+    {
+        preferences.markdownManualRender = originalManualRender;
+    }
+}
+
+// An undo that raises ends without NSUndoManagerDidUndoChangeNotification.
+// The hidden editor must not be left editable by it.
+- (void)testUndoThatRaisesWithEditorHiddenLeavesEditorUneditable
+{
+    XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                  @"no document window can be loaded here");
+    MPDocument *document = self.document;
+    NSUndoManager *undoManager = document.undoManager;
+
+    [undoManager beginUndoGrouping];
+    [undoManager registerUndoWithTarget:self handler:^(id target) {
+        [NSException raise:NSRangeException format:@"A step that raises"];
+    }];
+    [undoManager endUndoGrouping];
+    [self hideEditorPane];
+
+    XCTAssertThrows([undoManager undo]);
+
+    // The document restores the editor at the end of the event.
+    XCTAssertTrue(MPRunLoopUntil(5.0, ^BOOL{
+        return !document.editor.isEditable;
+    }), @"The hidden editor must not be left editable");
+    XCTAssertFalse([self editorTakesTyping],
+                   @"The hidden editor must still refuse typing");
+}
+
+// With the editor pane showing, Undo and Redo work as before and leave the
+// editor editable.
+- (void)testUndoAndRedoWithEditorShowingLeaveEditorEditable
+{
+    XCTSkipUnless([self loadDocumentWindowWithText:@"Before"],
+                  @"no document window can be loaded here");
+    MPDocument *document = self.document;
+    NSUndoManager *undoManager = document.undoManager;
+
+    [self typeText:@" typed"];
+    XCTAssertTrue(document.editorVisible,
+                  @"Precondition: the editor pane is showing");
+
+    [undoManager undo];
+    XCTAssertEqualObjects(document.editor.string, @"Before");
+    XCTAssertTrue(document.editor.isEditable);
+
+    [undoManager redo];
+    XCTAssertEqualObjects(document.editor.string, @"Before typed");
+    XCTAssertTrue(document.editor.isEditable);
+}
+
+#pragma mark - Issue #649: Restore Pane From Collapsed State
+
+- (MPDocumentSplitView *)attachSplitViewWithEditorFrame:(NSRect)editorFrame
+                                           previewFrame:(NSRect)previewFrame
+                                                 editor:(NSView **)editorOut
+                                                preview:(WebView **)previewOut
+{
+    MPDocumentSplitView *splitView = [[MPDocumentSplitView alloc]
+        initWithFrame:NSMakeRect(0, 0, 800, 600)];
+    splitView.vertical = YES;
+    NSView *editor = [[NSView alloc] initWithFrame:editorFrame];
+    WebView *preview = [[WebView alloc] initWithFrame:previewFrame];
+    [splitView addSubview:editor];
+    [splitView addSubview:preview];
+    self.document.splitView = splitView;
+    self.document.editorContainer = editor;
+    self.document.preview = preview;
+    *editorOut = editor;
+    *previewOut = preview;
+    return splitView;
+}
+
+// A hidden (collapsed) editor with a non-zero frame width reads as not
+// visible, offers "Restore Editor Pane" even with no saved ratio, and
+// toggling restores it at a usable width.
+- (void)testHiddenEditorOffersRestoreAndRestoresAtUsableWidth
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalEditorOnRight = preferences.editorOnRight;
+
+    @try {
+        preferences.editorOnRight = NO;
+        NSView *editor = nil;
+        WebView *preview = nil;
+        MPDocumentSplitView *splitView = [self
+            attachSplitViewWithEditorFrame:NSMakeRect(0, 0, 399, 600)
+                              previewFrame:NSMakeRect(400, 0, 400, 600)
+                                    editor:&editor
+                                   preview:&preview];
+        editor.hidden = YES;
+
+        XCTAssertFalse(self.document.editorVisible,
+                       @"A hidden editor container is not visible");
+        XCTAssertTrue(self.document.previewVisible);
+        XCTAssertLessThan(self.document.previousSplitRatio, 0.0,
+                          @"Precondition: no saved split ratio");
+
+        MockMenuItem *item = [[MockMenuItem alloc]
+            initWithTitle:@"Hide Editor Pane"
+                   action:@selector(toggleEditorPane:)
+            keyEquivalent:@""];
+        [self.document validateUserInterfaceItem:item];
+        XCTAssertEqualObjects(item.title,
+            NSLocalizedString(@"Restore Editor Pane", @"Toggle editor pane menu item"));
+        XCTAssertFalse(item.hidden,
+                       @"Restore item must stay visible with no saved ratio");
+
+        [self.document toggleEditorPane:nil];
+        XCTAssertFalse(editor.hidden, @"Restore un-hides the editor");
+        CGFloat total = splitView.frame.size.width - splitView.dividerThickness;
+        XCTAssertGreaterThanOrEqual(editor.frame.size.width, 0.1 * total);
+        XCTAssertTrue(self.document.editorVisible);
+    }
+    @finally {
+        preferences.editorOnRight = originalEditorOnRight;
+    }
+}
+
+// A hidden (collapsed) preview with a non-zero frame width reads as not
+// visible, offers "Restore Preview Pane", and toggling restores it.
+- (void)testHiddenPreviewOffersRestoreAndRestoresAtUsableWidth
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalEditorOnRight = preferences.editorOnRight;
+
+    @try {
+        preferences.editorOnRight = NO;
+        NSView *editor = nil;
+        WebView *preview = nil;
+        MPDocumentSplitView *splitView = [self
+            attachSplitViewWithEditorFrame:NSMakeRect(0, 0, 399, 600)
+                              previewFrame:NSMakeRect(400, 0, 400, 600)
+                                    editor:&editor
+                                   preview:&preview];
+        preview.hidden = YES;
+
+        XCTAssertFalse(self.document.previewVisible,
+                       @"A hidden preview is not visible");
+        XCTAssertTrue(self.document.editorVisible);
+        XCTAssertLessThan(self.document.previousSplitRatio, 0.0,
+                          @"Precondition: no saved split ratio");
+
+        MockMenuItem *item = [[MockMenuItem alloc]
+            initWithTitle:@"Hide Preview Pane"
+                   action:@selector(togglePreviewPane:)
+            keyEquivalent:@""];
+        [self.document validateUserInterfaceItem:item];
+        XCTAssertEqualObjects(item.title,
+            NSLocalizedString(@"Restore Preview Pane", @"Toggle preview pane menu item"));
+        XCTAssertFalse(item.hidden,
+                       @"Restore item must stay visible with no saved ratio");
+
+        [self.document togglePreviewPane:nil];
+        XCTAssertFalse(preview.hidden, @"Restore un-hides the preview");
+        CGFloat total = splitView.frame.size.width - splitView.dividerThickness;
+        XCTAssertGreaterThanOrEqual(preview.frame.size.width, 0.1 * total);
+        XCTAssertTrue(self.document.previewVisible);
+    }
+    @finally {
+        preferences.editorOnRight = originalEditorOnRight;
+    }
+}
+
+// A saved near-edge ratio (0.003) is not used for restoring a zero-width
+// editor; the restore falls back to a usable width.
+- (void)testRestoreEditorFromNearEdgeSavedRatioIsUsable
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalEditorOnRight = preferences.editorOnRight;
+
+    @try {
+        preferences.editorOnRight = NO;
+        NSView *editor = nil;
+        WebView *preview = nil;
+        MPDocumentSplitView *splitView = [self
+            attachSplitViewWithEditorFrame:NSMakeRect(0, 0, 0, 600)
+                              previewFrame:NSMakeRect(1, 0, 799, 600)
+                                    editor:&editor
+                                   preview:&preview];
+        self.document.previousSplitRatio = 0.003;
+
+        XCTAssertFalse(self.document.editorVisible);
+
+        [self.document toggleEditorPane:nil];
+        CGFloat total = splitView.frame.size.width - splitView.dividerThickness;
+        XCTAssertGreaterThanOrEqual(editor.frame.size.width, 0.1 * total,
+                                    @"Restored editor must be at least 10%% wide");
+        XCTAssertTrue(self.document.editorVisible);
+    }
+    @finally {
+        preferences.editorOnRight = originalEditorOnRight;
+    }
+}
+
+// Bringing a collapsed preview back (e.g. by a divider drag) renders the
+// preview once, on the not-visible -> visible transition only.
+- (void)testPreviewUncollapseTriggersRenderOnTransitionOnly
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalManualRender = preferences.markdownManualRender;
+
+    @try {
+        preferences.markdownManualRender = NO;
+        NSView *editor = nil;
+        WebView *preview = nil;
+        [self attachSplitViewWithEditorFrame:NSMakeRect(0, 0, 399, 600)
+                                previewFrame:NSMakeRect(400, 0, 400, 600)
+                                      editor:&editor
+                                     preview:&preview];
+        preview.hidden = YES;
+        MP649SpyRenderer *spy = [[MP649SpyRenderer alloc] init];
+        self.document.renderer = spy;
+        self.document.previewVisibleAtLastResize = NO;
+
+        preview.hidden = NO;
+        [self.document splitViewDidResizeSubviews:nil];
+        XCTAssertTrue(spy.parseAndRenderNowCalled,
+                      @"Uncollapsing the preview should render it");
+
+        spy.parseAndRenderNowCalled = NO;
+        [self.document splitViewDidResizeSubviews:nil];
+        XCTAssertFalse(spy.parseAndRenderNowCalled,
+                       @"No render without a visibility transition");
+    }
+    @finally {
+        preferences.markdownManualRender = originalManualRender;
+    }
+}
+
+// With manual rendering on, uncollapsing the preview does not render.
+- (void)testPreviewUncollapseDoesNotRenderInManualRenderMode
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalManualRender = preferences.markdownManualRender;
+
+    @try {
+        preferences.markdownManualRender = YES;
+        NSView *editor = nil;
+        WebView *preview = nil;
+        [self attachSplitViewWithEditorFrame:NSMakeRect(0, 0, 399, 600)
+                                previewFrame:NSMakeRect(400, 0, 400, 600)
+                                      editor:&editor
+                                     preview:&preview];
+        preview.hidden = YES;
+        MP649SpyRenderer *spy = [[MP649SpyRenderer alloc] init];
+        self.document.renderer = spy;
+        self.document.previewVisibleAtLastResize = NO;
+
+        preview.hidden = NO;
+        [self.document splitViewDidResizeSubviews:nil];
+        XCTAssertFalse(spy.parseAndRenderNowCalled,
+                       @"Manual render mode must not auto-render on uncollapse");
+    }
+    @finally {
+        preferences.markdownManualRender = originalManualRender;
+    }
+}
+
+
+#pragma mark - Saving With the Editor Pane Hidden
+
+// Saves `text` from a new document with "Ensure newline at end of file" on,
+// after hiding the editor pane when `hidden`, and reports what the save wrote,
+// what it left in the editor, and what Undo then does once the editor pane is
+// showing. The selection covers characters 2-6.
+- (NSDictionary<NSString *, id> *)outcomeOfSavingText:(NSString *)text
+                                     withEditorHidden:(BOOL)hidden
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalEnsuresNewline = preferences.editorEnsuresNewlineAtEndOfFile;
+    NSString *name = [NSString stringWithFormat:@"MPPaneToggle-%@.md",
+                      [NSUUID UUID].UUIDString];
+    NSURL *url = [NSURL fileURLWithPath:
+        [NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    MPDocument *document = [[MPDocument alloc] init];
+    NSMutableDictionary<NSString *, id> *outcome =
+        [NSMutableDictionary dictionary];
+
+    @try
+    {
+        preferences.editorEnsuresNewlineAtEndOfFile = YES;
+        if (!MPLoadDocumentWindow(document))
+            return nil;
+        // The document finishes setting up its editor and panes in a block it
+        // queues when the nib loads; let that run first.
+        __block BOOL ready = NO;
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{ ready = YES; }];
+        MPRunLoopUntil(10.0, ^BOOL{ return ready; });
+
+        MPEditorView *editor = document.editor;
+        editor.string = text;
+        editor.selectedRange = NSMakeRange(2, 5);
+        if (hidden)
+            [document toggleEditorPane:nil];
+        XCTAssertEqual(document.editorVisible, !hidden,
+                       @"Precondition: the editor pane is %@",
+                       hidden ? @"hidden" : @"showing");
+        XCTAssertTrue(document.previewVisible,
+                      @"Precondition: the preview pane is showing");
+        XCTAssertEqual(editor.isEditable, !hidden,
+                       @"Precondition: the editor is editable only while "
+                        "its pane is showing");
+
+        NSError *error = nil;
+        XCTAssertTrue([document writeToURL:url
+                                    ofType:@"net.daringfireball.markdown"
+                                     error:&error], @"%@", error);
+        outcome[@"written"] = [NSString stringWithContentsOfURL:url
+            encoding:NSUTF8StringEncoding error:NULL] ?: [NSNull null];
+        outcome[@"text"] = [editor.string copy];
+        outcome[@"selection"] = NSStringFromRange(editor.selectedRange);
+        outcome[@"editable"] = @(editor.isEditable);
+        outcome[@"editorVisible"] = @(document.editorVisible);
+        outcome[@"canUndo"] = @(document.undoManager.canUndo);
+
+        // Undo with the editor showing again: a text view that is not
+        // editable discards an undo step instead of applying it.
+        if (hidden)
+            [document toggleEditorPane:nil];
+        XCTAssertTrue(document.editorVisible,
+                      @"Precondition: the editor pane is showing");
+        [document.undoManager undo];
+        outcome[@"textAfterUndo"] = [editor.string copy];
+        outcome[@"canUndoAfterUndo"] = @(document.undoManager.canUndo);
+    }
+    @finally
+    {
+        [document close];
+        preferences.editorEnsuresNewlineAtEndOfFile = originalEnsuresNewline;
+        [[NSFileManager defaultManager] removeItemAtURL:url error:NULL];
+    }
+    return outcome;
+}
+
+// The editor is not editable while its pane is hidden. A save must still give
+// the file its newline, and leave the pane hidden and the editor uneditable.
+- (void)testSaveWithEditorHiddenEnsuresNewlineAtEndOfFile
+{
+    NSString *text = @"# Title\n\nNo newline at the end";
+    NSDictionary *outcome = [self outcomeOfSavingText:text
+                                     withEditorHidden:YES];
+    XCTSkipUnless(outcome, @"no document window can be loaded here");
+
+    NSString *terminated = [text stringByAppendingString:@"\n"];
+    XCTAssertEqualObjects(outcome[@"written"], terminated,
+                          @"The saved file must end with a newline");
+    XCTAssertEqualObjects(outcome[@"text"], terminated,
+                          @"The editor must hold what was saved");
+    XCTAssertEqualObjects(outcome[@"selection"],
+                          NSStringFromRange(NSMakeRange(2, 5)),
+                          @"The save must not move the selection");
+    XCTAssertEqualObjects(outcome[@"editorVisible"], @NO,
+                          @"The save must not bring the editor pane back");
+    XCTAssertEqualObjects(outcome[@"editable"], @NO,
+                          @"The hidden editor must be left uneditable");
+}
+
+// Hiding the editor pane must not change what a save does to the document:
+// the same file, the same text, and the same single undo step that takes the
+// newline back out.
+- (void)testSaveWithEditorHiddenMatchesSaveWithEditorShowing
+{
+    NSString *text = @"# Title\n\nNo newline at the end";
+    NSDictionary *showing = [self outcomeOfSavingText:text
+                                     withEditorHidden:NO];
+    NSDictionary *hidden = [self outcomeOfSavingText:text
+                                    withEditorHidden:YES];
+    XCTSkipUnless(showing && hidden,
+                  @"no document window can be loaded here");
+
+    XCTAssertEqualObjects(showing[@"canUndo"], @YES,
+                          @"Precondition: the added newline can be undone");
+    XCTAssertEqualObjects(showing[@"textAfterUndo"], text,
+                          @"Precondition: undoing it restores the text");
+    XCTAssertEqualObjects(showing[@"canUndoAfterUndo"], @NO,
+                          @"Precondition: the newline was one undo step");
+    for (NSString *key in @[@"written", @"text", @"selection", @"canUndo",
+                            @"textAfterUndo", @"canUndoAfterUndo"])
+        XCTAssertEqualObjects(hidden[key], showing[key],
+                              @"\"%@\" must not depend on whether the "
+                               "editor pane is showing", key);
+}
+
+// Text that already ends with a newline is saved as it is, with nothing added
+// to the undo history.
+- (void)testSaveWithEditorHiddenLeavesTerminatedTextAlone
+{
+    NSString *text = @"# Title\n\nA newline at the end\n";
+    NSDictionary *outcome = [self outcomeOfSavingText:text
+                                     withEditorHidden:YES];
+    XCTSkipUnless(outcome, @"no document window can be loaded here");
+
+    XCTAssertEqualObjects(outcome[@"written"], text);
+    XCTAssertEqualObjects(outcome[@"text"], text);
+    XCTAssertEqualObjects(outcome[@"canUndo"], @NO);
+    XCTAssertEqualObjects(outcome[@"editable"], @NO);
+}
+
 
 @end

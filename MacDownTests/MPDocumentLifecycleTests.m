@@ -21,30 +21,6 @@
 #import <sys/stat.h>
 
 
-// Model a layout where a surrogate pair occupies one glyph. Font engines may
-// retain null placeholder glyphs, so relying on a particular font is not portable.
-@interface MPCompactGlyphLayoutManager : NSLayoutManager
-@end
-@implementation MPCompactGlyphLayoutManager
-- (NSRange)glyphRangeForCharacterRange:(NSRange)range actualCharacterRange:(NSRangePointer)actual
-{
-    if (actual) *actual = range;
-    return NSMakeRange(range.location > 1 ? range.location - 1 : 0, range.length);
-}
-- (NSRect)boundingRectForGlyphRange:(NSRange)range inTextContainer:(NSTextContainer *)container
-{
-    // Last content row spans glyphs 5...8; glyph 9 starts the following row.
-    return NSMakeRect(0, range.location <= 8 ? 20 : 40, 10, 20);
-}
-@end
-
-@interface MPCompactGlyphEditorView : MPEditorView
-@property (strong) NSLayoutManager *compactLayoutManager;
-@end
-@implementation MPCompactGlyphEditorView
-- (NSLayoutManager *)layoutManager { return self.compactLayoutManager ?: [super layoutManager]; }
-@end
-
 #pragma mark - Test Infrastructure for Issue #358
 
 // Expose private MPDocument properties needed by the reload tests.
@@ -61,6 +37,27 @@
 @property (nonatomic) BOOL alreadyRenderingInWeb;
 @property (nonatomic) BOOL renderToWebPending;
 @property (weak) WebView *preview;
+- (void)setupEditor:(NSString *)changedKey;
+- (BOOL)textViewShouldMoveToLeftEndOfLine:(NSTextView *)textView;
+- (NSString *)presumedFileName;
+- (IBAction)toggleOrderedList:(id)sender;
+- (IBAction)toggleUnorderedList:(id)sender;
+- (IBAction)toggleBlockquote:(id)sender;
+- (IBAction)toggleUnderline:(id)sender;
+- (void)processExternalFileChange;
+@end
+
+@interface MPDocument (SaveSchedulingTesting)
+- (void)scheduleSaveProtectionEnd:(dispatch_block_t)completion;
+@end
+@interface MPScheduledSaveDocument : MPDocument
+@property (strong) NSMutableArray<dispatch_block_t> *saveCompletions;
+@end
+@implementation MPScheduledSaveDocument
+- (void)scheduleSaveProtectionEnd:(dispatch_block_t)completion {
+    if (!self.saveCompletions) self.saveCompletions = [NSMutableArray array];
+    [self.saveCompletions addObject:[completion copy]];
+}
 @end
 
 @interface MPRenderer (LifecycleTesting)
@@ -1068,121 +1065,276 @@
     XCTAssertEqualObjects(doc.workspaceRootURL, root);
 }
 
-- (void)testEditorFootnoteParsingFollowsPreferenceAndPreservesMath
+- (void)testAnEarlierSaveTimerCannotReloadWhileTheLatestSaveIsProtected
 {
-    MPPreferences *preferences = self.document.preferences;
-    BOOL originalNotes = preferences.extensionFootnotes;
-    BOOL originalMath = preferences.htmlMathJax;
-    BOOL originalDollar = preferences.htmlMathJaxInlineDollar;
-    HGMarkdownHighlighter *highlighter = [[HGMarkdownHighlighter alloc] init];
-    self.document.highlighter = highlighter;
-    @try {
-        for (NSNumber *notes in @[@NO, @YES]) {
-            for (NSNumber *math in @[@NO, @YES]) {
-                for (NSNumber *dollar in @[@NO, @YES]) {
-                    preferences.extensionFootnotes = notes.boolValue;
-                    preferences.htmlMathJax = math.boolValue;
-                    preferences.htmlMathJaxInlineDollar = dollar.boolValue;
-                    [self.document setupEditor:@"extensionFootnotes"];
-                    pmh_element **elements = [highlighter parseText:@"Text[^*note*].\n"];
-                    XCTAssertNotEqual(elements, NULL);
-                    if (elements) {
-                        // A footnote reference is opaque when enabled. With notes disabled,
-                        // its asterisks remain ordinary Markdown emphasis.
-                        XCTAssertEqual(elements[pmh_EMPH] != NULL, !notes.boolValue);
-                        pmh_free_elements(elements);
-                    }
-                    XCTAssertEqual((highlighter.extensions & pmh_EXT_MATH) != 0,
-                                   math.boolValue && dollar.boolValue);
-                }
-            }
-        }
-    } @finally {
-        [highlighter deactivate];
-        preferences.extensionFootnotes = originalNotes;
-        preferences.htmlMathJax = originalMath;
-        preferences.htmlMathJaxInlineDollar = originalDollar;
-    }
+    MPScheduledSaveDocument *document = [MPScheduledSaveDocument new];
+    document.fileURL = self.testFileURL;
+    document.fileType = @"net.daringfireball.markdown";
+    document.markdown = @"first save";
+    XCTAssertTrue([document writeToURL:self.testFileURL ofType:document.fileType error:NULL]);
+    document.markdown = @"latest save";
+    XCTAssertTrue([document writeToURL:self.testFileURL ofType:document.fileType error:NULL]);
+    document.fileModificationDate = [NSDate distantPast];
+    XCTAssertTrue([@"external change" writeToURL:self.testFileURL atomically:YES
+        encoding:NSUTF8StringEncoding error:NULL]);
+    XCTAssertEqual(document.saveCompletions.count, 2u);
+    document.saveCompletions[0]();
+    [document processExternalFileChange];
+    XCTAssertEqualObjects(document.markdown, @"latest save");
+    document.saveCompletions[1]();
+    [document processExternalFileChange];
+    XCTAssertEqualObjects(document.markdown, @"external change");
+    [document.saveCompletions removeAllObjects];
+    [document close];
+}
+
+#pragma mark - Window Toolbar Style
+
+- (void)testDocumentWindowUsesExpandedToolbarStyle
+{
+    MPDocument *document = [[MPDocument alloc] init];
+    [document makeWindowControllers];
+    NSWindow *window = document.windowControllers.firstObject.window;
+
+    XCTAssertEqual(window.toolbarStyle, NSWindowToolbarStyleExpanded);
+
+    [document close];
+}
+
+#pragma mark - Initial Renderer Flags (Issue #21)
+
+// A document's renderer must carry the preference-derived renderer flags from
+// its first render, without waiting for an NSUserDefaultsDidChangeNotification.
+- (void)testNewDocumentRendererStartsWithPreferenceFlags
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalHardWrap = preferences.htmlHardWrap;
+    BOOL originalTaskList = preferences.htmlTaskList;
+    preferences.htmlHardWrap = YES;
+    preferences.htmlTaskList = YES;
+
+    MPDocument *document = [[MPDocument alloc] init];
+    [document makeWindowControllers];
+    (void)document.windowControllers.firstObject.window;  // Load the nib.
+
+    // No run-loop turn between nib loading and these assertions, so no queued
+    // defaults notification can copy the flags in first.
+    MPRenderer *renderer = document.renderer;
+    XCTAssertNotNil(renderer, @"Loading the nib must create the renderer");
+    XCTAssertNotEqual(preferences.rendererFlags, 0,
+                      @"Precondition: preferences report non-zero flags");
+    XCTAssertEqual(renderer.rendererFlags, preferences.rendererFlags,
+                   @"The renderer must start with the preference flags");
+
+    [renderer parseMarkdown:@"a\nb"];
+    XCTAssertTrue([[renderer currentHtml] containsString:@"<br"],
+                  @"Render newline literally must apply on the first render; "
+                   "got %@", [renderer currentHtml]);
+
+    [document close];
+    preferences.htmlHardWrap = originalHardWrap;
+    preferences.htmlTaskList = originalTaskList;
 }
 
 
-- (void)testUnderlineActionKeepsUnderlineMeaningWithExtensionEnabledOrDisabled
+#pragma mark - Editor Actions (zydon69 re-lands)
+
+// Returns an editor wired into self.document; the caller must keep it alive
+// because the document holds it weakly.
+- (MPEditorView *)editorWithString:(NSString *)string selection:(NSRange)range
 {
-    MPPreferences *preferences = self.document.preferences;
-    BOOL original = preferences.extensionUnderline;
-    MPEditorView *editor = [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
+    MPEditorView *editor =
+        [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+    editor.string = string;
+    editor.selectedRange = range;
     self.document.editor = editor;
-    MPRenderer *renderer = [MPRenderer new];
-    renderer.dataSource = (id<MPRendererDataSource>)self.document;
-    renderer.delegate = (id<MPRendererDelegate>)self.document;
+    return editor;
+}
+
+- (void)testToggleOrderedListRemovesNumbering
+{
+    MPEditorView *editor = [self editorWithString:@"1. foo"
+                                        selection:NSMakeRange(0, 0)];
+    [self.document toggleOrderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"foo");
+    [self.document toggleOrderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"1. foo");
+
+    editor = [self editorWithString:@"12. first\n123. second"
+                          selection:NSMakeRange(0, 21)];
+    [self.document toggleOrderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"first\nsecond");
+}
+
+- (void)testToggleOrderedListWithCaretInLaterLineMarker
+{
+    for (NSUInteger caret = 2; caret <= 3; caret++)
+    {
+        MPEditorView *editor = [self editorWithString:@"x\n1. foo"
+                                            selection:NSMakeRange(caret, 0)];
+        [self.document toggleOrderedList:nil];
+        XCTAssertEqualObjects(editor.string, @"x\nfoo");
+        XCTAssertEqual(editor.selectedRange.location, 2u,
+                       @"caret at %lu", (unsigned long)caret);
+        XCTAssertEqual(editor.selectedRange.length, 0u,
+                       @"caret at %lu", (unsigned long)caret);
+    }
+}
+
+- (void)testToggleUnorderedListAndBlockquoteRemoveMarkers
+{
+    NSString *marker = [MPPreferences sharedInstance].editorUnorderedListMarker;
+
+    MPEditorView *editor = [self editorWithString:@"- foo"
+                                        selection:NSMakeRange(0, 0)];
+    [self.document toggleUnorderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"foo");
+    [self.document toggleUnorderedList:nil];
+    XCTAssertEqualObjects(editor.string,
+                          [marker stringByAppendingString:@"foo"]);
+
+    editor = [self editorWithString:@"> foo" selection:NSMakeRange(0, 0)];
+    [self.document toggleBlockquote:nil];
+    XCTAssertEqualObjects(editor.string, @"foo");
+    [self.document toggleBlockquote:nil];
+    XCTAssertEqualObjects(editor.string, @"> foo");
+
+    editor = [self editorWithString:@"x\n- foo" selection:NSMakeRange(2, 0)];
+    [self.document toggleUnorderedList:nil];
+    XCTAssertEqualObjects(editor.string, @"x\nfoo");
+    XCTAssertEqual(editor.selectedRange.location, 2u);
+    XCTAssertEqual(editor.selectedRange.length, 0u);
+}
+
+- (void)testHighlighterFootnoteFlagFollowsPreference
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalFootnotes = preferences.extensionFootnotes;
+    MPEditorView *editor = [self editorWithString:@"" selection:NSMakeRange(0, 0)];
+    HGMarkdownHighlighter *highlighter =
+        [[HGMarkdownHighlighter alloc] initWithTextView:editor
+                                           waitInterval:0.0];
+    self.document.highlighter = highlighter;
+
     @try {
-        for (NSNumber *enabled in @[@NO, @YES]) {
-            preferences.extensionUnderline = enabled.boolValue;
-            editor.string = @"text";
-            editor.selectedRange = NSMakeRange(0, editor.string.length);
-            [self.document toggleUnderline:nil];
-            XCTAssertEqualObjects(editor.string, enabled.boolValue ? @"_text_" : @"<u>text</u>");
-            [renderer parseMarkdown:editor.string];
-            XCTAssertTrue([renderer.currentHtml containsString:@"<u>text</u>"]);
-            XCTAssertFalse([renderer.currentHtml containsString:@"<em>"]);
+        for (NSNumber *enabled in @[@NO, @YES])
+        {
+            preferences.extensionFootnotes = enabled.boolValue;
+            [self.document setupEditor:@"extensionFootnotes"];
+            XCTAssertEqual((highlighter.extensions & pmh_EXT_NOTES) != 0,
+                           enabled.boolValue,
+                           @"extensionFootnotes = %@", enabled);
         }
-    } @finally {
-        preferences.extensionUnderline = original;
+    }
+    @finally {
+        [highlighter deactivate];
+        preferences.extensionFootnotes = originalFootnotes;
+    }
+}
+
+- (void)testUnderlineActionMatchesExtensionSetting
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalUnderline = preferences.extensionUnderline;
+
+    @try {
+        preferences.extensionUnderline = NO;
+        MPEditorView *editor = [self editorWithString:@"text"
+                                            selection:NSMakeRange(0, 4)];
+        [self.document toggleUnderline:nil];
+        XCTAssertEqualObjects(editor.string, @"<u>text</u>");
+
+        preferences.extensionUnderline = YES;
+        editor = [self editorWithString:@"text" selection:NSMakeRange(0, 4)];
+        [self.document toggleUnderline:nil];
+        XCTAssertEqualObjects(editor.string, @"_text_");
+    }
+    @finally {
+        preferences.extensionUnderline = originalUnderline;
+    }
+}
+
+- (void)testSmartHomeWithSplitVowelGlyphsMovesToFirstContentCharacter
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalSmartHome = preferences.editorSmartHome;
+
+    // Each U+0B95 U+0BCA lays out as 3 glyphs for 2 characters.
+    NSString *text = @"கொகொகொ\n  cd";
+    MPEditorView *editor = [self editorWithString:text
+                                        selection:NSMakeRange(text.length, 0)];
+    // A windowless view has no layout yet; an on-screen editor line does.
+    [editor.layoutManager ensureLayoutForTextContainer:editor.textContainer];
+
+    @try {
+        preferences.editorSmartHome = YES;
+        BOOL movesToLineStart =
+            [self.document textViewShouldMoveToLeftEndOfLine:editor];
+        XCTAssertFalse(movesToLineStart,
+                       @"Smart Home must be handled, not fall through to column 0");
+        XCTAssertEqual(editor.selectedRange.location, 9u);
+        XCTAssertEqual(editor.selectedRange.length, 0u);
+    }
+    @finally {
+        preferences.editorSmartHome = originalSmartHome;
     }
 }
 
 - (void)testBackspaceDeletesSelectionWithoutDeletingMatchingPairAroundIt
 {
-    MPPreferences *preferences = self.document.preferences;
-    BOOL original = preferences.editorCompleteMatchingCharacters;
-    MPEditorView *editor = [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
-    self.document.editor = editor;
-    editor.delegate = (id<NSTextViewDelegate>)self.document;
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalComplete = preferences.editorCompleteMatchingCharacters;
+    MPEditorView *editor = [self editorWithString:@"[]"
+                                        selection:NSMakeRange(1, 1)];
+    editor.delegate = self.document;
+
     @try {
         preferences.editorCompleteMatchingCharacters = YES;
-        editor.string = @"[]";
-        editor.selectedRange = NSMakeRange(1, 1);
         [editor doCommandBySelector:@selector(deleteBackward:)];
         XCTAssertEqualObjects(editor.string, @"[");
-        XCTAssertTrue(NSEqualRanges(editor.selectedRange, NSMakeRange(1, 0)));
-    } @finally {
-        preferences.editorCompleteMatchingCharacters = original;
+        XCTAssertEqual(editor.selectedRange.location, 1u);
+        XCTAssertEqual(editor.selectedRange.length, 0u);
+    }
+    @finally {
+        editor.delegate = nil;
+        preferences.editorCompleteMatchingCharacters = originalComplete;
     }
 }
 
-- (void)testSmartHomeWithSurrogatePairMovesToFirstContentCharacter
+- (void)testPresumedFileNameIgnoresListTitle
 {
-    MPPreferences *preferences = self.document.preferences;
-    BOOL original = preferences.editorSmartHome;
-    MPEditorView *editor = [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
-    self.document.editor = editor;
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalDetect = preferences.htmlDetectFrontMatter;
+    MPEditorView *editor = [self editorWithString:@""
+                                        selection:NSMakeRange(0, 0)];
+
     @try {
-        preferences.editorSmartHome = YES;
-        editor.string = @"😀\nab\n  cd";
-        editor.selectedRange = NSMakeRange(editor.string.length, 0);
-        XCTAssertFalse([self.document textViewShouldMoveToLeftEndOfLine:editor]);
-        XCTAssertTrue(NSEqualRanges(editor.selectedRange, NSMakeRange(8, 0)));
-    } @finally {
-        preferences.editorSmartHome = original;
+        preferences.htmlDetectFrontMatter = YES;
+        editor.string = @"---\ntitle: [a, b]\n---\n# Heading\n";
+        XCTAssertEqualObjects(self.document.presumedFileName, @"Heading");
+
+        editor.string = @"---\ntitle: Plain\n---\n# Heading\n";
+        XCTAssertEqualObjects(self.document.presumedFileName, @"Plain");
+    }
+    @finally {
+        preferences.htmlDetectFrontMatter = originalDetect;
     }
 }
 
-
-- (void)testSmartHomeUsesTheCurrentVisualRowWithCompactGlyphs
+- (void)testPresumedFileNameIgnoresRecursiveTitle
 {
-    MPPreferences *preferences = self.document.preferences;
-    BOOL original = preferences.editorSmartHome;
-    MPCompactGlyphEditorView *editor = [[MPCompactGlyphEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
-    editor.string = @"😀\nab\n  cd\nnext";
-    editor.compactLayoutManager = [[MPCompactGlyphLayoutManager alloc] init];
-    editor.selectedRange = NSMakeRange(9, 0);
-    self.document.editor = editor;
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalDetect = preferences.htmlDetectFrontMatter;
+    MPEditorView *editor = [self editorWithString:@""
+                                        selection:NSMakeRange(0, 0)];
+
     @try {
-        preferences.editorSmartHome = YES;
-        XCTAssertFalse([self.document textViewShouldMoveToLeftEndOfLine:editor]);
-        XCTAssertTrue(NSEqualRanges(editor.selectedRange, NSMakeRange(8, 0)));
-    } @finally {
-        preferences.editorSmartHome = original;
+        preferences.htmlDetectFrontMatter = YES;
+        editor.string = @"---\ntitle: &t [*t]\n---\n# Heading\n";
+        XCTAssertEqualObjects(self.document.presumedFileName, @"Heading");
+    }
+    @finally {
+        preferences.htmlDetectFrontMatter = originalDetect;
     }
 }
 

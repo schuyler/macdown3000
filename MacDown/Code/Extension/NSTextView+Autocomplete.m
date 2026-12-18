@@ -56,6 +56,22 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 @implementation NSTextView (Autocomplete)
 
+/** Commits text an input method has marked, as confirming it would.
+ *
+ * Called before a command edits the text, so the edit works on committed
+ * text. The input context hears that the composition ended only when this
+ * view is the key window's first responder, the only time it is active.
+ */
+- (void)commitMarkedText
+{
+    if (!self.hasMarkedText)
+        return;
+    [self unmarkText];
+    NSWindow *window = self.window;
+    if (window.isKeyWindow && window.firstResponder == self)
+        [self.inputContext discardMarkedText];
+}
+
 - (BOOL)substringInRange:(NSRange)range isSurroundedByPrefix:(NSString *)prefix
                   suffix:(NSString *)suffix
 {
@@ -297,6 +313,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 - (BOOL)toggleForMarkupPrefix:(NSString *)prefix suffix:(NSString *)suffix
 {
+    [self commitMarkedText];
     NSRange range = self.selectedRange;
     NSString *selection = [self.string substringWithRange:range];
     BOOL isOn = NO;
@@ -327,51 +344,90 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 - (void)toggleBlockWithPattern:(NSString *)pattern prefix:(NSString *)prefix
 {
-    NSRegularExpression *regex = [[NSRegularExpression alloc] initWithPattern:pattern options:0 error:NULL];
-    if (!regex || !prefix.length)
-        return;
+    [self commitMarkedText];
+    NSRegularExpression *regex =
+        [[NSRegularExpression alloc] initWithPattern:pattern options:0
+                                               error:NULL];
     NSString *content = self.string;
-    NSRange selection = self.selectedRange;
-    NSRange lineRange = [content lineRangeForRange:selection];
+    NSRange selectedRange = self.selectedRange;
+    NSRange lineRange = [content lineRangeForRange:selectedRange];
+
     NSString *toProcess = [content substringWithRange:lineRange];
-    BOOL trailingNewline = [toProcess hasSuffix:@"\n"];
-    if (trailingNewline)
-        toProcess = [toProcess substringToIndex:toProcess.length - 1];
-    NSArray<NSString *> *lines = [toProcess componentsSeparatedByString:@"\n"];
-    NSMutableArray<NSTextCheckingResult *> *matches = [NSMutableArray array];
-    BOOL marked = YES;
-    for (NSString *line in lines) {
-        NSTextCheckingResult *match = [regex firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
-        BOOL hasMarker = match && match.range.location == 0 && match.range.length > 0;
-        marked = marked && hasMarker;
-        [matches addObject:hasMarker ? (id)match : (id)NSNull.null];
+    BOOL hasTrailingNewline = NO;
+    if ([toProcess hasSuffix:@"\n"])
+    {
+        toProcess = [toProcess substringToIndex:(toProcess.length - 1)];
+        hasTrailingNewline = YES;
     }
-    NSMutableArray *processedLines = [NSMutableArray array];
-    NSUInteger sourceOffset = lineRange.location;
-    NSUInteger mappedStart = selection.location;
-    NSUInteger mappedEnd = NSMaxRange(selection);
-    NSUInteger originalEnd = mappedEnd;
-    for (NSUInteger i = 0; i < lines.count; i++) {
-        NSString *line = lines[i];
-        NSUInteger removed = marked ? matches[i].range.length : 0;
-        NSUInteger added = marked ? 0 : prefix.length;
-        [processedLines addObject:marked ? [line substringFromIndex:removed]
-                                         : [prefix stringByAppendingString:line]];
-        if (selection.location >= sourceOffset)
-            mappedStart = mappedStart - MIN(removed, selection.location - sourceOffset) + added;
-        if (originalEnd >= sourceOffset)
-            mappedEnd = mappedEnd - MIN(removed, originalEnd - sourceOffset) + added;
-        sourceOffset += line.length + 1;
+
+    NSArray *lines = [toProcess componentsSeparatedByString:@"\n"];
+
+    BOOL isMarked = YES;
+    NSMutableArray *matchLengths =
+        [NSMutableArray arrayWithCapacity:lines.count];
+    for (NSString *line in lines)
+    {
+        NSRange matchRange =
+            [regex rangeOfFirstMatchInString:line options:0
+                                       range:NSMakeRange(0, line.length)];
+        if (matchRange.location == NSNotFound)
+        {
+            isMarked = NO;
+            break;
+        }
+        [matchLengths addObject:@(matchRange.length)];
     }
-    NSString *processed = [processedLines componentsJoinedByString:@"\n"];
-    if (trailingNewline)
-        processed = [processed stringByAppendingString:@"\n"];
+
+    NSUInteger prefixLength = prefix.length;
+    NSMutableArray *modLines = [NSMutableArray arrayWithCapacity:lines.count];
+
+    __block NSUInteger totalShift = 0;
+    [lines enumerateObjectsUsingBlock:^(id obj, NSUInteger index, BOOL *stop) {
+        NSString *line = obj;
+        if (line.length)
+            totalShift += prefixLength;
+        if (!isMarked)
+            line = [prefix stringByAppendingString:line];
+        else
+            line = [line substringFromIndex:[matchLengths[index] unsignedIntegerValue]];
+        [modLines addObject:line];
+    }];
+
+    NSString *processed = [modLines componentsJoinedByString:@"\n"];
+    if (hasTrailingNewline)
+        processed = [NSString stringWithFormat:@"%@\n", processed];
     [self insertText:processed replacementRange:lineRange];
-    self.selectedRange = NSMakeRange(mappedStart, mappedEnd - mappedStart);
+
+    if (!isMarked)
+    {
+        selectedRange.location += prefixLength;
+        if (selectedRange.length + totalShift >= prefixLength)
+            selectedRange.length += totalShift - prefixLength;
+        else    // Underflow.
+            selectedRange.length = 0;
+    }
+    else
+    {
+        NSUInteger firstLen = [matchLengths[0] unsignedIntegerValue];
+        NSUInteger removed = 0;
+        NSUInteger lineStart = lineRange.location;
+        for (NSUInteger i = 0; i < lines.count; i++)
+        {
+            NSRange marker =
+                NSMakeRange(lineStart, [matchLengths[i] unsignedIntegerValue]);
+            removed += NSIntersectionRange(marker, selectedRange).length;
+            lineStart += [lines[i] length] + 1;
+        }
+        selectedRange.location -=
+            MIN(firstLen, selectedRange.location - lineRange.location);
+        selectedRange.length -= removed;
+    }
+    self.selectedRange = selectedRange;
 }
 
 - (void)indentSelectedLinesWithPadding:(NSString *)padding
 {
+    [self commitMarkedText];
     NSString *content = self.string;
     NSRange selectedRange = self.selectedRange;
     NSRange lineRange = [content lineRangeForRange:selectedRange];
@@ -404,6 +460,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 - (void)unindentSelectedLines
 {
+    [self commitMarkedText];
     NSString *content = self.string;
     NSRange selectedRange = self.selectedRange;
     NSRange lineRange = [content lineRangeForRange:selectedRange];
@@ -480,10 +537,9 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     NSData *mapped = map[content];
     if (!mapped)
         return NO;
-    NSArray *components = @[NSTemporaryDirectory(),
-                             [NSString stringWithFormat:@"%lu", content.hash]];
-    NSString *path = [NSString pathWithComponents:components];
-    [mapped writeToFile:path atomically:NO];
+    NSString *path = MPWriteDataToUniqueTemporaryFile(mapped, @"image.png", NULL);
+    if (!path)
+        return NO;
     NSString *text = [NSString stringWithFormat:@"![%@](%@)", content, path];
     [self insertText:text replacementRange:NSMakeRange(0, contentLength)];
     self.selectedRange = NSMakeRange(2, contentLength);
@@ -656,6 +712,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 - (void)makeHeaderForSelectedLinesWithLevel:(NSUInteger)level
 {
     NSAssert(level <= 6, @"Should be 1-6, or 0 (convert to paragraph).");
+    [self commitMarkedText];
     NSString *content = self.string;
     NSRange selectedRange = self.selectedRange;
     NSRange lineRange = [content lineRangeForRange:selectedRange];
