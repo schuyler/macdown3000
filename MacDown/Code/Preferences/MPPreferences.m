@@ -174,7 +174,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 }
 
 // The reader never writes. A timed-out read can finish later without changing
-// preferences; a serial queue also bounds outstanding blocked reads per process.
+// preferences.
 + (NSDictionary *)readLegacyDomain:(NSString *)domain
                      fromDefaults:(NSUserDefaults *)source timeout:(NSTimeInterval)seconds
 {
@@ -448,24 +448,6 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
         [defaults removeObjectForKey:key];
 }
 
-/** Load app-default preferences on first launch.
- *
- * Preferences that need to be initialized manually are put here, and will be
- * applied when the user launches MacDown the first time.
- *
- * Avoid putting preferences that doe not need initialization here. E.g. a
- * boolean preference defaults to `NO` implicitly (because `nil.booleanValue` is
- * `NO` in Objective-C), thus does not need initialization.
- *
- * Note that since this is called only when the user launches the app the first
- * time, new preferences that breaks backward compatibility should NOT be put
- * here. An example would be adding a boolean config to turn OFF an existing
- * functionality. If you add the defualt-loading code here, existing users
- * upgrading from an old version will not have this method invoked, thus
- * effecting app behavior.
- *
- * @see -loadDefaultUserDefaults
- */
 + (NSDictionary *)freshInstallationDefaults
 {
     return @{
@@ -479,10 +461,29 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
         @"editorLineSpacing": @(kMPDefaultEditorLineSpacing),
         @"editorSyncScrolling": @(kMPDefaultEditorSyncScrolling),
         @"htmlStyleName": kMPDefaultHtmlStyleName,
-        @"htmlDefaultDirectoryUrl": NSHomeDirectory(), @"documentZoomLevel": @1.0
+        @"htmlDefaultDirectoryUrl": NSHomeDirectory().stringByAbbreviatingWithTildeInPath, @"documentZoomLevel": @1.0
     };
 }
 
+/** Load app-default preferences on first launch.
+ *
+ * Preferences that need to be initialized manually are listed in
+ * +freshInstallationDefaults, and will be applied when the user launches
+ * MacDown the first time.
+ *
+ * Avoid listing preferences that doe not need initialization there. E.g. a
+ * boolean preference defaults to `NO` implicitly (because `nil.booleanValue` is
+ * `NO` in Objective-C), thus does not need initialization.
+ *
+ * Note that since this is called only when the user launches the app the first
+ * time, new preferences that breaks backward compatibility should NOT be put
+ * there. An example would be adding a boolean config to turn OFF an existing
+ * functionality. If you add the defualt-loading code here, existing users
+ * upgrading from an old version will not have this method invoked, thus
+ * effecting app behavior.
+ *
+ * @see -loadDefaultUserDefaults
+ */
 - (void)loadDefaultPreferences
 {
     NSDictionary *existing = [self.userDefaults persistentDomainForName:self.preferencesDomainName];

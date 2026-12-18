@@ -17,7 +17,6 @@
                    legacyReader:(NSDictionary *(^)(void))reader;
 - (NSString *)preferencesDomainName;
 + (dispatch_queue_t)legacyMigrationReadQueue;
-+ (NSDictionary *)pendingMigrationDefaults;
 @end
 
 @interface MPDelayedDomainDefaults : NSUserDefaults
@@ -1420,8 +1419,11 @@
             XCTAssertEqualObjects(persisted[@"editorMaximumWidth"], @1000.0);
             XCTAssertEqualObjects(persisted[@"editorAutoSave"], @YES);
             XCTAssertNil(persisted[@"MPPendingLegacyPreferenceClears"]);
+            XCTestExpectation *retried = [self expectationWithDescription:@"Completed migration must not be retried"];
+            retried.inverted = YES;
             MPPreferences *nextLaunch = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
-                legacyReader:^NSDictionary *{ XCTFail(@"Completed migration must not be retried"); return nil; }];
+                legacyReader:^NSDictionary *{ [retried fulfill]; return nil; }];
+            [self waitForExpectations:@[retried] timeout:0.5];
             XCTAssertNil(nextLaunch.editorStyleName);
             XCTAssertNil(nextLaunch.htmlStyleName);
             XCTAssertTrue(nextLaunch.editorAutoSave);
@@ -1459,14 +1461,18 @@
         NSDictionary *persisted = [defaults persistentDomainForName:domain];
         XCTAssertNotNil(persisted[@"firstVersionInstalled"]);
         XCTAssertEqualObjects(persisted[@"editorAutoSave"], @YES);
+        XCTAssertEqualObjects(persisted[@"editorMaximumWidth"], @1000.0);
         XCTAssertEqualObjects(persisted[@"MPMigrationVersion"], @6);
         XCTAssertNil(persisted[@"MPPendingLegacyPreferenceClears"]);
         XCTAssertNil(preferences.editorStyleName);
         XCTAssertNil(preferences.htmlStyleName);
         // Simulate a process restart: registration values are not persisted.
         [defaults setVolatileDomain:registration forName:NSRegistrationDomain];
+        XCTestExpectation *retried = [self expectationWithDescription:@"Failed migration must not be retried"];
+        retried.inverted = YES;
         MPPreferences *nextLaunch = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
-            legacyReader:^NSDictionary *{ XCTFail(@"Failed migration must not be retried"); return nil; }];
+            legacyReader:^NSDictionary *{ [retried fulfill]; return nil; }];
+        [self waitForExpectations:@[retried] timeout:0.5];
         XCTAssertNil(nextLaunch.editorStyleName);
         XCTAssertNil(nextLaunch.htmlStyleName);
     } @finally {
