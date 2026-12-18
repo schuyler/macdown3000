@@ -39,7 +39,6 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 @property (strong) NSUserDefaults *migrationDefaults;
 @property (copy) NSString *migrationDomainName;
 @property (copy) NSSet<NSString *> *migrationProtectedKeys;
-@property (copy) NSDictionary *migrationRegistrationBefore;
 @property (copy) NSDictionary *migrationRegistrationFallbacks;
 @property (strong) id migrationChangesObserver;
 @end
@@ -90,21 +89,13 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 
 - (NSSet<NSString *> *)explicitlyClearedMigrationKeys
 {
-    NSMutableSet *keys = [NSMutableSet setWithArray:
+    return [NSSet setWithArray:
         [self.userDefaults arrayForKey:@"MPPendingLegacyPreferenceClears"] ?: @[]];
-    NSDictionary *current = [self.userDefaults persistentDomainForName:self.preferencesDomainName];
-    // Once this installation has been initialized, an absent theme means the
-    // existing "no theme" choice; it must not expose an interim fallback.
-    if (current[@"firstVersionInstalled"])
-        for (NSString *key in @[@"editorStyleName", @"htmlStyleName"])
-            if (!current[key]) [keys addObject:key];
-    return keys;
 }
 
 - (void)installMigrationFallbacks
 {
     NSUserDefaults *defaults = self.userDefaults;
-    self.migrationRegistrationBefore = [defaults volatileDomainForName:NSRegistrationDomain];
     NSMutableDictionary *fallbacks = [[[self class] pendingMigrationDefaults] mutableCopy];
     [fallbacks removeObjectsForKeys:self.explicitlyClearedMigrationKeys.allObjects];
     self.migrationRegistrationFallbacks = fallbacks;
@@ -135,14 +126,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 - (void)restoreMigrationRegistrationForKeys:(NSArray<NSString *> *)keys
 {
     NSMutableDictionary *current = [[self.userDefaults volatileDomainForName:NSRegistrationDomain] mutableCopy];
-    for (NSString *key in keys) {
-        id fallback = self.migrationRegistrationFallbacks[key];
-        if (!fallback || ![current[key] isEqual:fallback]) continue;
-        // Preserve registrations installed by another component during the read.
-        id previous = self.migrationRegistrationBefore[key];
-        if (previous) current[key] = previous;
-        else [current removeObjectForKey:key];
-    }
+    [current removeObjectsForKeys:keys];
     [self.userDefaults setVolatileDomain:current forName:NSRegistrationDomain];
 }
 
@@ -205,7 +189,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     });
     if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW,
                        (int64_t)(seconds * NSEC_PER_SEC))) != 0) {
-        NSLog(@"[MPPreferences] Legacy domain read timed out; will retry on next launch");
+        NSLog(@"[MPPreferences] Legacy domain read timed out; skipping migration");
         return nil;
     }
     return legacy;
@@ -237,30 +221,31 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 - (void)beginLegacyMigrationWithReader:(NSDictionary *(^)(void))reader
 {
     NSUserDefaults *defaults = self.userDefaults;
-    if ([defaults boolForKey:@"MPDidMigrateFromLegacyBundleIdentifier"]) return;
     // Neither the read nor its timeout blocks startup. Only the main queue
     // applies a successful snapshot, after checking current explicit choices.
+    // A failed read completes the migration without importing anything.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *legacy = reader ? reader() : [[self class]
             readLegacyDomain:@"com.uranusjr.macdown" fromDefaults:defaults timeout:2.0];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!legacy) return; // Fallbacks remain usable; retry next launch.
             NSDictionary *explicitValues = [defaults persistentDomainForName:self.preferencesDomainName];
             NSMutableSet *protected = [NSMutableSet setWithArray:explicitValues.allKeys ?: @[]];
             [protected unionSet:self.explicitlyClearedMigrationKeys];
             self.migrationProtectedKeys = protected;
-            NSMutableDictionary *imported = [legacy mutableCopy];
-            [imported removeObjectsForKeys:protected.allObjects];
-            [[self class] applyLegacyPreferences:imported toDefaults:defaults
-                                          domain:self.preferencesDomainName];
+            if (legacy) {
+                NSMutableDictionary *imported = [legacy mutableCopy];
+                [imported removeObjectsForKeys:protected.allObjects];
+                [[self class] applyLegacyPreferences:imported toDefaults:defaults
+                                              domain:self.preferencesDomainName];
+            }
             [NSNotificationCenter.defaultCenter removeObserver:self.migrationChangesObserver];
             self.migrationChangesObserver = nil;
             // Remove interim registrations first, so the ordinary missing-value
             // initialization can persist real defaults for the next launch.
             [self restoreMigrationRegistrationForKeys:self.migrationRegistrationFallbacks.allKeys];
             [defaults setBool:YES forKey:@"MPDidMigrateFromLegacyBundleIdentifier"];
-            @try { [self finishLoadingPreferences]; }
-            @finally { self.migrationProtectedKeys = nil; }
+            [self finishLoadingPreferences];
+            self.migrationProtectedKeys = nil;
             [defaults removeObjectForKey:@"MPPendingLegacyPreferenceClears"];
         });
     });

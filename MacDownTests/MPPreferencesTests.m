@@ -1378,53 +1378,15 @@
     }
 }
 
-- (void)testRetryCanRestoreLegacyValuesDespiteRegisteredFallbacks
-{
-    NSString *legacy = [@"migration.retry.source." stringByAppendingString:NSUUID.UUID.UUIDString];
-    NSString *current = [@"migration.retry.target." stringByAppendingString:NSUUID.UUID.UUIDString];
-    NSUserDefaults *source = [[NSUserDefaults alloc] initWithSuiteName:legacy];
-    NSUserDefaults *destination = [[NSUserDefaults alloc] initWithSuiteName:current];
-    NSDictionary *registration = [destination volatileDomainForName:NSRegistrationDomain];
-    @try {
-        [destination registerDefaults:[MPPreferences pendingMigrationDefaults]];
-        MPDelayedDomainDefaults *blocked = [[MPDelayedDomainDefaults alloc] initWithSuiteName:legacy];
-        blocked.releaseRead = dispatch_semaphore_create(0);
-        blocked.completedRead = dispatch_semaphore_create(0);
-        XCTAssertFalse([MPPreferences migrateLegacyDomain:legacy fromDefaults:blocked
-            toDefaults:destination domain:current timeout:0.01]);
-        dispatch_semaphore_signal(blocked.releaseRead);
-        XCTestExpectation *finished = [self expectationWithDescription:@"Failed attempt reader finished"];
-        dispatch_async([MPPreferences legacyMigrationReadQueue], ^{ [finished fulfill]; });
-        [self waitForExpectations:@[finished] timeout:2];
-        XCTAssertNil([destination persistentDomainForName:current][@"htmlStyleName"]);
-        XCTAssertNil([destination persistentDomainForName:current][@"lateOnlyKey"]);
-        [source setPersistentDomain:@{@"htmlStyleName": @"recovered theme",
-                                      @"editorBaseFontInfo": @{@"name": @"Menlo-Regular", @"size": @20},
-                                      @"extensionTables": @NO} forName:legacy];
-        XCTAssertTrue([MPPreferences migrateLegacyDomain:legacy fromDefaults:source
-            toDefaults:destination domain:current timeout:2]);
-        NSDictionary *persisted = [destination persistentDomainForName:current];
-        XCTAssertEqualObjects(persisted[@"htmlStyleName"], @"recovered theme");
-        XCTAssertEqualObjects(persisted[@"editorBaseFontInfo"][@"size"], @20);
-        XCTAssertEqualObjects(persisted[@"extensionTables"], @NO);
-    } @finally {
-        [source removePersistentDomainForName:legacy];
-        [destination removePersistentDomainForName:current];
-        [destination setVolatileDomain:registration forName:NSRegistrationDomain];
-    }
-}
-
 - (void)testNoThemeChoicesSurvivePendingMigrationCompletionAndNextLaunch
 {
-    for (NSNumber *choiceTime in @[@0, @1, @2]) {
+    for (NSNumber *choiceTime in @[@1, @2]) {
         NSString *domain = [@"migration.no-theme." stringByAppendingString:NSUUID.UUID.UUIDString];
         NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:domain];
         NSDictionary *registration = [defaults volatileDomainForName:NSRegistrationDomain];
         dispatch_semaphore_t release = dispatch_semaphore_create(0);
         XCTestExpectation *entered = [self expectationWithDescription:@"Read waits for theme choice"];
         @try {
-            if (choiceTime.integerValue == 0)
-                [defaults setObject:@"existing installation" forKey:@"firstVersionInstalled"];
             MPPreferences *preferences = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
                 legacyReader:^NSDictionary *{
                     [entered fulfill];
@@ -1436,8 +1398,6 @@
             if (choiceTime.integerValue == 1) {
                 preferences.editorStyleName = nil;
                 preferences.htmlStyleName = nil;
-            }
-            if (choiceTime.integerValue < 2) {
                 XCTAssertNil(preferences.editorStyleName);
                 XCTAssertNil(preferences.htmlStyleName);
             }
@@ -1473,45 +1433,79 @@
     }
 }
 
-- (void)testPendingThemeClearSurvivesAFailedReadAndRetryOnNextLaunch
+- (void)testFailedReadCompletesMigrationAndFinishesLoading
 {
-    NSString *domain = [@"migration.failed-clear." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *domain = [@"migration.failed-read." stringByAppendingString:NSUUID.UUID.UUIDString];
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:domain];
     NSDictionary *registration = [defaults volatileDomainForName:NSRegistrationDomain];
     dispatch_semaphore_t release = dispatch_semaphore_create(0);
-    XCTestExpectation *entered = [self expectationWithDescription:@"First read remains pending"];
-    XCTestExpectation *failed = [self expectationWithDescription:@"First reader returns failure"];
+    XCTestExpectation *entered = [self expectationWithDescription:@"Read remains pending"];
     @try {
-        MPPreferences *first = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
+        MPPreferences *preferences = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
             legacyReader:^NSDictionary *{
                 [entered fulfill];
                 dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
-                dispatch_async(dispatch_get_main_queue(), ^{ [failed fulfill]; });
                 return nil;
             }];
         [self waitForExpectations:@[entered] timeout:2];
-        first.editorStyleName = nil;
-        first.htmlStyleName = nil;
+        preferences.editorStyleName = nil;
+        preferences.htmlStyleName = nil;
         dispatch_semaphore_signal(release);
-        [self waitForExpectations:@[failed] timeout:2];
-        XCTAssertFalse([defaults boolForKey:@"MPDidMigrateFromLegacyBundleIdentifier"]);
-        XCTAssertEqualObjects([NSSet setWithArray:[defaults arrayForKey:@"MPPendingLegacyPreferenceClears"]],
-            ([NSSet setWithArray:@[@"editorStyleName", @"htmlStyleName"]]));
-        // Simulate a process restart: registration values are not persisted.
-        [defaults setVolatileDomain:registration forName:NSRegistrationDomain];
-        MPPreferences *retry = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
-            legacyReader:^NSDictionary *{
-                return @{@"editorStyleName": @"legacy editor", @"htmlStyleName": @"legacy preview", @"MPMigrationVersion": @6};
-            }];
         XCTNSPredicateExpectation *completed = [[XCTNSPredicateExpectation alloc]
             initWithPredicate:[NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary *bindings) {
                 return [defaults boolForKey:@"MPDidMigrateFromLegacyBundleIdentifier"];
             }] object:nil];
         [self waitForExpectations:@[completed] timeout:3];
-        XCTAssertNil(retry.editorStyleName);
-        XCTAssertNil(retry.htmlStyleName);
+        NSDictionary *persisted = [defaults persistentDomainForName:domain];
+        XCTAssertNotNil(persisted[@"firstVersionInstalled"]);
+        XCTAssertEqualObjects(persisted[@"editorAutoSave"], @YES);
+        XCTAssertEqualObjects(persisted[@"MPMigrationVersion"], @6);
+        XCTAssertNil(persisted[@"MPPendingLegacyPreferenceClears"]);
+        XCTAssertNil(preferences.editorStyleName);
+        XCTAssertNil(preferences.htmlStyleName);
+        // Simulate a process restart: registration values are not persisted.
+        [defaults setVolatileDomain:registration forName:NSRegistrationDomain];
+        MPPreferences *nextLaunch = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
+            legacyReader:^NSDictionary *{ XCTFail(@"Failed migration must not be retried"); return nil; }];
+        XCTAssertNil(nextLaunch.editorStyleName);
+        XCTAssertNil(nextLaunch.htmlStyleName);
+    } @finally {
+        dispatch_semaphore_signal(release);
+        [defaults removePersistentDomainForName:domain];
+        [defaults setVolatileDomain:registration forName:NSRegistrationDomain];
+    }
+}
+
+- (void)testThemeClearsFromAnInterruptedLaunchSurviveTheNextLaunch
+{
+    NSString *domain = [@"migration.interrupted." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:domain];
+    NSDictionary *registration = [defaults volatileDomainForName:NSRegistrationDomain];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    XCTestExpectation *entered = [self expectationWithDescription:@"Read remains pending"];
+    @try {
+        // State left by a launch that quit while its read was pending,
+        // after the user chose no themes.
+        [defaults setObject:@[@"editorStyleName", @"htmlStyleName"]
+                     forKey:@"MPPendingLegacyPreferenceClears"];
+        MPPreferences *preferences = [[MPPreferences alloc] initWithDefaults:defaults domain:domain
+            legacyReader:^NSDictionary *{
+                [entered fulfill];
+                dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+                return @{@"editorStyleName": @"legacy editor", @"htmlStyleName": @"legacy preview"};
+            }];
+        [self waitForExpectations:@[entered] timeout:2];
+        XCTAssertNil(preferences.editorStyleName);
+        XCTAssertNil(preferences.htmlStyleName);
+        dispatch_semaphore_signal(release);
+        XCTNSPredicateExpectation *completed = [[XCTNSPredicateExpectation alloc]
+            initWithPredicate:[NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary *bindings) {
+                return [defaults boolForKey:@"MPDidMigrateFromLegacyBundleIdentifier"];
+            }] object:nil];
+        [self waitForExpectations:@[completed] timeout:3];
+        XCTAssertNil(preferences.editorStyleName);
+        XCTAssertNil(preferences.htmlStyleName);
         XCTAssertNil([defaults objectForKey:@"MPPendingLegacyPreferenceClears"]);
-        XCTAssertEqualObjects([defaults persistentDomainForName:domain][@"editorAutoSave"], @YES);
     } @finally {
         dispatch_semaphore_signal(release);
         [defaults removePersistentDomainForName:domain];
