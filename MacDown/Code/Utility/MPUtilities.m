@@ -181,13 +181,6 @@ NSString *MPReadFileOfPath(NSString *path)
 
 NSString *MPWriteDataToUniqueTemporaryFile(NSData *data, NSString *fileName, NSError **error)
 {
-    if (!data || !fileName.length || ![fileName isEqualToString:fileName.lastPathComponent]
-            || [fileName isEqualToString:@"."] || [fileName isEqualToString:@".."]) {
-        if (error)
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain
-                                        code:NSFileWriteInvalidFileNameError userInfo:nil];
-        return nil;
-    }
     NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [@"MacDown-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     NSFileManager *manager = NSFileManager.defaultManager;

@@ -725,19 +725,16 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     BOOL registersUndo = undo.isUndoRegistrationEnabled;
     BOOL startsGroup = registersUndo && !undo.isUndoing && !undo.isRedoing;
     if (startsGroup) [undo beginUndoGrouping];
-    @try {
-        if (registersUndo) [[undo prepareWithInvocationTarget:self] setMarkdown:previous];
-        // A scripting property is literal content, so bypass the interactive
-        // shouldChangeText delegate's matching-character autocompletion.
-        editor.string = content;
-        self.loadedString = nil;
-        [editor didChangeText];
-        // NSDocument tracks registered groups and undo/redo itself. Incrementing
-        // here as well would leave the document dirty after undo to its baseline.
-        if (!registersUndo) [self updateChangeCount:NSChangeDone];
-    } @finally {
-        if (startsGroup) [undo endUndoGrouping];
-    }
+    if (registersUndo) [[undo prepareWithInvocationTarget:self] setMarkdown:previous];
+    // A scripting property is literal content, so bypass the interactive
+    // shouldChangeText delegate's matching-character autocompletion.
+    editor.string = content;
+    self.loadedString = nil;
+    [editor didChangeText];
+    // NSDocument tracks registered groups and undo/redo itself. Incrementing
+    // here as well would leave the document dirty after undo to its baseline.
+    if (!registersUndo) [self updateChangeCount:NSChangeDone];
+    if (startsGroup) [undo endUndoGrouping];
 }
 
 - (NSString *)html
@@ -1543,12 +1540,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
     self.pendingDiskFingerprint = nil;
     self.collectingDiskFingerprint = YES;
-    BOOL result;
-    @try {
-        result = [super writeToURL:url ofType:typeName error:outError];
-    } @finally {
-        self.collectingDiskFingerprint = NO;
-    }
+    BOOL result = [super writeToURL:url ofType:typeName error:outError];
+    self.collectingDiskFingerprint = NO;
     if (result && [url isEqual:self.fileURL])
         self.diskContentFingerprint = self.pendingDiskFingerprint;
 
@@ -2386,7 +2379,6 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
 - (void)renderer:(MPRenderer *)renderer didProduceHTMLOutput:(NSString *)html
 {
-    if (self.documentClosed) return;
     // Issue #358: Only gate on alreadyRenderingInWeb when the preview has
     // completed its first load (isPreviewReady == YES).  Before the first
     // successful load, WebView frame-load delegate callbacks may not fire,
@@ -5370,7 +5362,7 @@ to link outside that scope.", \
     // watcher for an old session. Related to #478.
     [self stopFileWatching];
 
-    if (self.documentClosed || !self.fileURL || !self.fileURL.isFileURL)
+    if (!self.fileURL || !self.fileURL.isFileURL)
         return;
 
     if (![MPFileWatcher canWatchPath:self.fileURL.path])
@@ -5391,7 +5383,7 @@ to link outside that scope.", \
                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                      dispatch_get_main_queue(), ^{
                      MPDocument *s = weakSelf;
-                     if (!s || s.documentClosed || s.fileWatchGeneration != generation) return;
+                     if (!s || s.fileWatchGeneration != generation) return;
                      if (![s.fileURL.path isEqualToString:path]) return;  // Save As changed URL
                      if (s.fileWatcher.isWatching) return;                // already restarted
                      if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
@@ -5423,7 +5415,7 @@ to link outside that scope.", \
 - (void)handleExternalFileChange
 {
     // Ignore if this was our own save
-    if (self.documentClosed || self.isSelfSaving)
+    if (self.isSelfSaving)
         return;
 
     // Issue #543: While the keep/discard sheet is up, drop further
@@ -5452,7 +5444,7 @@ to link outside that scope.", \
                       (int64_t)(self.externalChangeCoalesceInterval * NSEC_PER_SEC)),
         dispatch_get_main_queue(), ^{
             MPDocument *strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.documentClosed || strongSelf.fileWatchGeneration != generation)
+            if (!strongSelf || strongSelf.fileWatchGeneration != generation)
                 return;
             strongSelf.externalChangeCoalescePending = NO;
             [strongSelf processExternalFileChange];
@@ -5466,7 +5458,7 @@ to link outside that scope.", \
     if (self.documentClosed || self.isSelfSaving)
         return;
 
-    if (self.documentClosed || !self.fileURL || !self.fileURL.isFileURL)
+    if (!self.fileURL || !self.fileURL.isFileURL)
         return;
 
     // Verify the file actually changed by checking modification date
@@ -5574,7 +5566,6 @@ to link outside that scope.", \
 
 - (void)reloadFromDisk
 {
-    if (self.documentClosed) return;
     NSDictionary *attrs = [[NSFileManager defaultManager]
         attributesOfItemAtPath:self.fileURL.path error:nil];
     NSError *error = nil;

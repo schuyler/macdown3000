@@ -72,19 +72,24 @@ static NSURL *MPCopyBundledFile(NSString *resource, NSString *extension, NSError
     return target;
 }
 
-// Remember the private copy while its document remains open. A subsequent
-// opening after close gets a fresh copy without overwriting a user's edits.
+// Reuse an open document's private copy, including one state-restored from an
+// earlier launch. A subsequent opening after close gets a fresh copy without
+// overwriting a user's edits.
 static NSURL *MPBundledFileURL(NSString *resource, NSString *extension)
 {
-    static NSMutableDictionary<NSString *, NSURL *> *openedURLs;
-    if (!openedURLs) openedURLs = [NSMutableDictionary dictionary];
-    NSString *key = [resource stringByAppendingPathExtension:extension];
-    NSURL *existing = openedURLs[key];
-    if (existing && [[NSDocumentController sharedDocumentController] documentForURL:existing])
-        return existing;
-    NSURL *target = MPCopyBundledFile(resource, extension, NULL);
-    if (target) openedURLs[key] = target;
-    return target;
+    NSString *name = [resource stringByAppendingPathExtension:extension];
+    NSString *tempPath = NSTemporaryDirectory().stringByResolvingSymlinksInPath;
+    for (NSDocument *document in [NSDocumentController sharedDocumentController].documents)
+    {
+        NSURL *url = document.fileURL;
+        NSURL *directory = url.URLByDeletingLastPathComponent;
+        NSString *parent = directory.URLByDeletingLastPathComponent.path.stringByResolvingSymlinksInPath;
+        if ([url.lastPathComponent isEqualToString:name]
+                && [directory.lastPathComponent hasPrefix:@"MacDown-"]
+                && [parent isEqualToString:tempPath])
+            return url;
+    }
+    return MPCopyBundledFile(resource, extension, NULL);
 }
 
 NS_INLINE void MPOpenBundledFile(NSString *resource, NSString *extension)

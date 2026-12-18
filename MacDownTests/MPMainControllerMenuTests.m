@@ -177,4 +177,20 @@
     }
 }
 
+- (void)testBundledHelpReusesRestoredDocumentFromEarlierLaunch
+{
+    NSDocumentController *controller = NSDocumentController.sharedDocumentController;
+    NSURL *restored = [MPMainController copyBundledFile:@"help" extension:@"md" error:NULL];
+    NSDocument *document = [NSDocument new];
+    document.fileURL = restored;
+    [controller addDocument:document];
+    @try {
+        XCTAssertEqualObjects([MPMainController bundledFileURL:@"help" extension:@"md"], restored);
+    } @finally {
+        [controller removeDocument:document];
+        [document close];
+        [NSFileManager.defaultManager removeItemAtURL:restored.URLByDeletingLastPathComponent error:NULL];
+    }
+}
+
 @end
