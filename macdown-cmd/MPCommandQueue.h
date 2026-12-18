@@ -54,7 +54,7 @@ static inline NSArray *MPCommandQueueLoad(NSURL *file, NSError **error) {
         return nil;
     }
     struct stat status;
-    if (fstat(descriptor, &status) != 0 || status.st_size < 0
+    if (fstat(descriptor, &status) != 0
         || status.st_size > MPCommandQueueMaximumBytes) {
         close(descriptor);
         MPCommandQueueFail(error, @"Invalid pending command request file");
@@ -96,7 +96,6 @@ static inline BOOL MPCommandQueueSave(NSArray *requests, NSURL *file, NSError **
         return MPCommandQueueFail(error, @"Pending command queue is full");
     NSString *pattern = [file.path stringByAppendingString:@".XXXXXX"];
     char *temporary = strdup(pattern.fileSystemRepresentation);
-    if (!temporary) return MPCommandQueueFail(error, @"Cannot allocate command queue temporary path");
     int descriptor = mkstemp(temporary);
     BOOL written = descriptor >= 0;
     NSUInteger offset = 0;
@@ -118,10 +117,6 @@ static inline BOOL MPCommandQueueSave(NSArray *requests, NSURL *file, NSError **
 static inline NSArray *MPCommandQueuePerform(NSURL *directory, NSDictionary *request,
                                              BOOL drain, NSError **error) {
     if (error) *error = nil;
-    if (!directory.isFileURL) {
-        MPCommandQueueFail(error, @"Invalid command queue directory");
-        return nil;
-    }
     NSFileManager *manager = [NSFileManager defaultManager];
     if (![manager createDirectoryAtURL:directory withIntermediateDirectories:YES
                            attributes:@{NSFilePosixPermissions: @0700} error:error]) return nil;
@@ -174,7 +169,6 @@ static inline NSArray *MPCommandQueuePerform(NSURL *directory, NSDictionary *req
 }
 
 static inline BOOL MPCommandQueueEnqueue(NSURL *directory, NSDictionary *request, NSError **error) {
-    if (!request) return MPCommandQueueFail(error, @"Missing command request");
     return MPCommandQueuePerform(directory, request, NO, error) != nil;
 }
 static inline NSArray *MPCommandQueueReadPending(NSURL *directory, NSError **error) {

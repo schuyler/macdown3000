@@ -328,8 +328,7 @@ NS_INLINE void treat()
     id legacyFolders = [defaults objectForKey:kMPFoldersToOpenKey inSuiteNamed:self.commandPreferencesSuiteName];
     if (pending.count
         || (!self.didMigrateLegacyCommands &&
-            (([legacyFiles isKindOfClass:[NSArray class]] && [legacyFiles count])
-             || ([legacyFolders isKindOfClass:[NSArray class]] && [legacyFolders count])
+            ([legacyFiles count] || [legacyFolders count]
              || [defaults objectForKey:kMPPipedContentFileToOpen inSuiteNamed:self.commandPreferencesSuiteName])))
         return NO;
     return !self.preferences.supressesUntitledDocumentOnLaunch;
@@ -429,8 +428,6 @@ NS_INLINE void treat()
     if (files || folders || pipePath) {
         NSMutableDictionary *request = [@{@"files": files ?: @[], @"folders": folders ?: @[]} mutableCopy];
         if (pipePath) {
-            if (!MPCommandQueuePathIsValid(pipePath))
-                return MPCommandQueueFail(error, @"Invalid legacy piped input path");
             NSError *readError = nil;
             NSData *data = [NSData dataWithContentsOfFile:pipePath options:0 error:&readError];
             if (!data) {
