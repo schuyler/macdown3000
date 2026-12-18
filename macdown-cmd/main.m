@@ -42,7 +42,8 @@ int main(int argc, const char * argv[])
         NSMutableOrderedSet<NSURL *> *folderURLs = [NSMutableOrderedSet orderedSet];
         for (NSString *arg in argproc.arguments)
         {
-            if ([arg isEqualToString:@"-"]) continue;
+            if (!arg.length || [arg isEqualToString:@"-"])
+                continue;
             NSURL *url = MPCommandFileURL(arg, pwd);
             BOOL isDir = NO;
             if ([fm fileExistsAtPath:url.path isDirectory:&isDir] && isDir)

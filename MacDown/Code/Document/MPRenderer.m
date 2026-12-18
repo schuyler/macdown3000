@@ -21,9 +21,10 @@
 
 // Warning: If the version of MathJax is ever updated, please check the status
 // of https://github.com/mathjax/MathJax/issues/548. If the fix has been merged
-// in to MathJax, then the WebResourceLoadDelegate can be removed from MPDocument
-// and MathJax.js can be removed from this project.
-static NSString * const kMPMathJaxCDN =
+// in to MathJax, then the MathJax.js redirect can be removed from MPDocument's
+// WebResourceLoadDelegate and MathJax.js can be removed from this project. The
+// delegate's font redirect still serves the bundled TeX fonts.
+NSString * const kMPMathJaxCDN =
     @"https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.3/MathJax.js"
     @"?config=TeX-AMS-MML_HTMLorMML";
 static NSString * const kMPPrismScriptDirectory = @"Prism/components";
@@ -31,6 +32,7 @@ static NSString * const kMPPrismThemeDirectory = @"Prism/themes";
 static NSString * const kMPPrismPluginDirectory = @"Prism/plugins";
 static size_t kMPRendererNestingLevel = SIZE_MAX;
 static int kMPRendererTOCLevel = 6;  // h1 to h6.
+static const NSTimeInterval kMPRendererLoadingPollInterval = 0.01;
 
 
 NS_INLINE NSURL *MPExtensionURL(NSString *name, NSString *extension)
@@ -93,6 +95,78 @@ NS_INLINE NSArray *MPPrismScriptURLsForLanguage(NSString *language)
     return urls;
 }
 
+// Lowercases a link reference label and collapses each run of whitespace
+// in it, so that labels Hoedown treats as the same label compare equal.
+NS_INLINE NSString *MPNormalizedLinkLabel(NSString *label)
+{
+    static NSRegularExpression *spaceRegex = nil;
+    static dispatch_once_t spaceToken;
+    dispatch_once(&spaceToken, ^{
+        spaceRegex = [[NSRegularExpression alloc] initWithPattern:@"\\s+"
+                                                          options:0
+                                                            error:NULL];
+    });
+    NSRange range = NSMakeRange(0, label.length);
+    label = [spaceRegex stringByReplacingMatchesInString:label options:0
+                                                   range:range
+                                            withTemplate:@" "];
+    return label.lowercaseString;
+}
+
+// The normalized labels of the link reference definitions ("[label]: url")
+// in text. With footnotes on, "[^label]:" defines a footnote instead.
+NS_INLINE NSSet *MPLinkReferenceLabels(NSString *text, BOOL footnotes)
+{
+    static NSRegularExpression *labelRegex = nil;
+    static dispatch_once_t labelToken;
+    dispatch_once(&labelToken, ^{
+        NSString *pattern = @"^\\x{FEFF}? {0,3}\\[([^\\]\\n]+)\\]:";
+        NSRegularExpressionOptions ops =
+            NSRegularExpressionAnchorsMatchLines;
+        labelRegex = [[NSRegularExpression alloc] initWithPattern:pattern
+                                                          options:ops
+                                                            error:NULL];
+    });
+
+    NSMutableSet *labels = [NSMutableSet set];
+    NSArray *matches = [labelRegex matchesInString:text options:0
+                                             range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *match in matches)
+    {
+        NSString *label = [text substringWithRange:[match rangeAtIndex:1]];
+        if (footnotes && [label hasPrefix:@"^"])
+            continue;
+        [labels addObject:MPNormalizedLinkLabel(label)];
+    }
+    return labels;
+}
+
+// Whether the nearest bracket before location, within its paragraph, is an
+// opening one. A blank line ends the paragraph.
+NS_INLINE BOOL MPFollowsOpenBracket(NSString *text, NSUInteger location)
+{
+    BOOL blankSoFar = NO;   // The line being scanned has only spaces or tabs.
+    for (NSUInteger i = location; i > 0; i--)
+    {
+        unichar c = [text characterAtIndex:i - 1];
+        if (c == '[')
+            return YES;
+        if (c == ']')
+            return NO;
+        if (c == '\n')
+        {
+            if (blankSoFar)
+                return NO;
+            blankSoFar = YES;
+        }
+        else if (c != ' ' && c != '\t')
+        {
+            blankSoFar = NO;
+        }
+    }
+    return NO;
+}
+
 /**
  * Preprocess markdown to work around Hoedown parser limitations.
  *
@@ -106,7 +180,7 @@ NS_INLINE NSArray *MPPrismScriptURLsForLanguage(NSString *language)
  * - Block elements inside existing code blocks may be incorrectly modified
  * - Blockquotes may need special handling
  */
-NS_INLINE NSString *MPPreprocessMarkdown(NSString *text)
+NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
 {
     if (!text.length)
         return text;
@@ -154,13 +228,30 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text)
     // Requires whitespace to avoid matching [text][ref] (explicit reference links).
     // Uses negative lookbehind (?<!\]) to avoid matching the ref part of [text][ref]
     // when it appears before another [ on a different line.
+    // The text holds no bracket. The lookahead captures the text of the
+    // bracket that follows, when that bracket closes.
     static NSRegularExpression *shortcutRegex = nil;
     static dispatch_once_t shortcutToken;
     dispatch_once(&shortcutToken, ^{
-        NSString *pattern = @"(?<!\\])\\[([^\\]]+)\\](\\s+)(?=\\[)";
+        NSString *pattern = @"(?<!\\])\\[([^\\[\\]]+)\\](\\s+)"
+                            @"(?=\\[(?:([^\\]]*)\\])?)";
         shortcutRegex = [[NSRegularExpression alloc] initWithPattern:pattern
                                                              options:0
                                                                error:NULL];
+    });
+
+    // Reference-like lines (Issue #37)
+    // Matches a line Hoedown's is_ref() or is_footnote() could take for a
+    // definition: at most three spaces, then [id] and ": ".
+    static NSRegularExpression *referenceRegex = nil;
+    static dispatch_once_t referenceToken;
+    dispatch_once(&referenceToken, ^{
+        NSString *pattern = @"^( {0,3}\\[[^\\]\\n]*\\]): ";
+        NSRegularExpressionOptions ops =
+            NSRegularExpressionAnchorsMatchLines;
+        referenceRegex = [[NSRegularExpression alloc] initWithPattern:pattern
+                                                              options:ops
+                                                                error:NULL];
     });
 
     NSString *result = text;
@@ -172,21 +263,49 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text)
                                              withTemplate:@"$1\n\n$2"];
 
     // Issue #25: Convert shortcut links to explicit form when followed by [
-    result = [shortcutRegex stringByReplacingMatchesInString:result options:0
-                                                       range:NSMakeRange(0, result.length)
-                                                withTemplate:@"[$1][]$2"];
+    // A match is left as typed when no link reference is involved: its text
+    // is on one line and is not a reference label, neither is the text of
+    // the bracket that follows, and no bracket is open before it. Hoedown
+    // would render the [] as text there.
+    NSSet *labels = MPLinkReferenceLabels(
+        result, (flags & HOEDOWN_EXT_FOOTNOTES) != 0);
+    NSMutableString *rewritten = [result mutableCopy];
+    NSArray *shortcuts =
+        [shortcutRegex matchesInString:result options:0
+                                 range:NSMakeRange(0, result.length)];
+    for (NSTextCheckingResult *match in [shortcuts reverseObjectEnumerator])
+    {
+        NSRange textRange = [match rangeAtIndex:1];
+        NSRange nextRange = [match rangeAtIndex:3];
+        NSString *label = [result substringWithRange:textRange];
+        NSString *next = nil;
+        if (nextRange.location != NSNotFound)
+            next = [result substringWithRange:nextRange];
+
+        BOOL isReference =
+            [labels containsObject:MPNormalizedLinkLabel(label)]
+            || (next && [labels containsObject:MPNormalizedLinkLabel(next)]);
+        if (!isReference
+                && [label rangeOfString:@"\n"].location == NSNotFound
+                && !MPFollowsOpenBracket(result, match.range.location))
+            continue;
+        [rewritten insertString:@"[]" atIndex:NSMaxRange(textRange) + 1];
+    }
+    result = rewritten;
 
     // Issue #37: Break reference link pattern inside fenced code blocks.
     // Hoedown's is_ref() matches [id]: patterns before code blocks are parsed.
-    // Insert zero-width space between ] and : to prevent matching.
+    // Insert zero-width space between ] and : on the lines it could match.
     NSMutableString *mut = [result mutableCopy];
     NSArray *blocks = [blockRegex matchesInString:mut options:0
                                             range:NSMakeRange(0, mut.length)];
     for (NSTextCheckingResult *match in [blocks reverseObjectEnumerator]) {
         NSRange contentRange = [match rangeAtIndex:3];
         NSString *content = [mut substringWithRange:contentRange];
-        content = [content stringByReplacingOccurrencesOfString:@"]: "
-                                                     withString:@"]\u200B: "];
+        NSRange range = NSMakeRange(0, content.length);
+        content = [referenceRegex
+            stringByReplacingMatchesInString:content options:0 range:range
+                                withTemplate:@"$1\u200B: "];
         [mut replaceCharactersInRange:contentRange withString:content];
     }
     return mut;
@@ -197,7 +316,7 @@ NS_INLINE NSString *MPHTMLFromMarkdown(
     hoedown_renderer *htmlRenderer, hoedown_renderer *tocRenderer)
 {
     // Preprocess markdown for Hoedown compatibility (Issues #254, #36, #37)
-    text = MPPreprocessMarkdown(text);
+    text = MPPreprocessMarkdown(text, flags);
 
     NSData *inputData = [text dataUsingEncoding:NSUTF8StringEncoding];
     hoedown_document *document = hoedown_document_new(
@@ -234,9 +353,11 @@ NS_INLINE NSString *MPHTMLFromMarkdown(
                                                               error:NULL];
         });
         NSRange replaceRange = NSMakeRange(0, result.length);
+        NSString *tocTemplate =
+            [NSRegularExpression escapedTemplateForString:toc];
         result = [tocRegex stringByReplacingMatchesInString:result options:0
                                                       range:replaceRange
-                                               withTemplate:toc];
+                                               withTemplate:tocTemplate];
         hoedown_document_free(document);
         hoedown_buffer_free(ob);
     }
@@ -432,6 +553,7 @@ NS_INLINE hoedown_renderer *MPCreateHTMLRenderer(MPRenderer *renderer, int tocLe
         hoedown_malloc(sizeof(hoedown_html_renderer_state_extra));
     extra->language_addition = language_addition;
     extra->owner = (__bridge void *)renderer;
+    extra->checkbox_index = 0;
 
     ((hoedown_html_renderer_state *)htmlRenderer->opaque)->opaque = extra;
     return htmlRenderer;
@@ -488,6 +610,28 @@ NS_INLINE NSString *MPEscapeHTMLText(NSString *value)
     return escaped;
 }
 
+/**
+ * Origin of kMPMathJaxCDN as a CSP source expression, e.g.
+ * "https://cdnjs.cloudflare.com".
+ *
+ * MathJax resolves its configuration, jax and fonts against the script
+ * element's own src, so every one of them comes from this origin. Deriving the
+ * source expression from the URL keeps the policy from drifting away from the
+ * URL actually loaded when the CDN changes.
+ */
+NS_INLINE NSString *MPMathJaxCDNOrigin(void)
+{
+    NSURLComponents *cdn = [NSURLComponents componentsWithString:kMPMathJaxCDN];
+    NSCAssert(cdn.scheme.length && cdn.host.length,
+              @"kMPMathJaxCDN must carry a scheme and host");
+    if (cdn.port)
+    {
+        return [NSString stringWithFormat:@"%@://%@:%@",
+                                          cdn.scheme, cdn.host, cdn.port];
+    }
+    return [NSString stringWithFormat:@"%@://%@", cdn.scheme, cdn.host];
+}
+
 NS_INLINE NSString *MPPreviewContentSecurityPolicy(void)
 {
     // MathJax 2.x relies on eval/new Function during startup, and bundled
@@ -498,17 +642,25 @@ NS_INLINE NSString *MPPreviewContentSecurityPolicy(void)
     // that source — the <img> container still lays out, but the bits never
     // load. MPImageRenderingTests pins this contract; update it deliberately
     // if you tighten the policy.
-    return @"default-src 'none'; "
-           @"base-uri 'none'; "
-           @"form-action 'none'; "
-           @"object-src 'none'; "
-           @"frame-src 'none'; "
-           @"img-src data: file: http: https:; "
-           @"media-src data: file: http: https:; "
-           @"style-src 'self' 'unsafe-inline' file:; "
-           @"font-src data: file:; "
-           @"connect-src http: https:; "
-           @"script-src 'self' file: https://cdnjs.cloudflare.com 'unsafe-eval'";
+    //
+    // font-src carries the MathJax origin for the same reason script-src does:
+    // MathJax requests the TeX faces from it. MPDocument serves the bundled
+    // faces from file:; the origin covers any face the bundle lacks, which
+    // blocked would make the HTML-CSS output jax stall for its web-font timeout
+    // and then fall back to bitmap image fonts.
+    NSString *mathJax = MPMathJaxCDNOrigin();
+    return [NSString stringWithFormat:
+            @"default-src 'none'; "
+            @"base-uri 'none'; "
+            @"form-action 'none'; "
+            @"object-src 'none'; "
+            @"frame-src 'none'; "
+            @"img-src data: file: http: https:; "
+            @"media-src data: file: http: https:; "
+            @"style-src 'self' 'unsafe-inline' file:; "
+            @"font-src data: file: %@; "
+            @"connect-src http: https:; "
+            @"script-src 'self' file: %@ 'unsafe-eval'", mathJax, mathJax];
 }
 
 NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
@@ -727,14 +879,20 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
         // Parse in backgound
         [self parseMarkdown:markdown];
         
-        // Wait untils is renderer has finished loading OR until the maxDelay has passed
-        // This should result in overall faster update times
-        NSDate *start = [NSDate date];
-        __block BOOL rendererIsLoading = true;
-        while (rendererIsLoading || [start timeIntervalSinceNow] >= maxDelay) {
+        // Wait until the preview has finished loading, or until maxDelay
+        // has passed, whichever comes first.
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:maxDelay];
+        NSTimeInterval remaining;
+        while ((remaining = [deadline timeIntervalSinceNow]) > 0)
+        {
+            __block BOOL rendererIsLoading = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 rendererIsLoading = [self.dataSource rendererLoading];
             });
+            if (!rendererIsLoading)
+                break;
+            [NSThread sleepForTimeInterval:
+                MIN(kMPRendererLoadingPollInterval, remaining)];
         }
         
         // Render on main thread
@@ -769,10 +927,6 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
 - (void)parseMarkdown:(NSString *)markdown {
     [self.currentLanguages removeAllObjects];
 
-    // Reset checkbox index counter for interactive checkbox support.
-    // Related to GitHub issue #269.
-    hoedown_patch_reset_checkbox_index();
-    
     id<MPRendererDelegate> delegate = self.delegate;
     int extensions = [delegate rendererExtensions:self];
     BOOL smartypants = [delegate rendererHasSmartyPants:self];
@@ -873,6 +1027,19 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
 {
     if (path)
         self.resourceTimestamps[path] = @(timestamp);
+}
+
+- (NSTimeInterval)bumpTimestampForResourcePath:(NSString *)path
+{
+    // A timestamp reaches the URL as whole seconds, so a second one recorded
+    // in the same second would leave the URL, and the cached resource, as
+    // they were.
+    NSTimeInterval timestamp = floor([[NSDate date] timeIntervalSince1970]);
+    NSNumber *previous = path ? self.resourceTimestamps[path] : nil;
+    if (previous && timestamp <= floor(previous.doubleValue))
+        timestamp = floor(previous.doubleValue) + 1;
+    [self setTimestamp:timestamp forResourcePath:path];
+    return timestamp;
 }
 
 - (void)clearResourceTimestamps
