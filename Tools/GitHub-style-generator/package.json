@@ -11,6 +11,6 @@
   "dependencies": {
     "@primer/css": "^22.3.3",
     "@primer/primitives": "^11.10.1",
-    "sass": "^1.105.1"
+    "sass": "^1.109.0"
   }
 }
