@@ -1684,6 +1684,7 @@
         [board clearContents];
         if (savedItems.count) [board writeObjects:savedItems];
     }
+}
 
 #pragma mark - ATX Heading Requires a Space
 
