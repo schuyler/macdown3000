@@ -10,6 +10,11 @@
 @protocol MPRendererDataSource;
 @protocol MPRendererDelegate;
 
+// The MathJax loader URL the preview requests. The bundle serves this and the
+// TeX fonts locally (see -[MPDocument webView:resource:willSendRequest:…]), so
+// MPDocument matches requests against this origin.
+extern NSString * const kMPMathJaxCDN;
+
 
 typedef NS_ENUM(NSUInteger, MPCodeBlockAccessoryType)
 {
@@ -39,6 +44,12 @@ typedef NS_ENUM(NSUInteger, MPCodeBlockAccessoryType)
 /// Set a cache-busting timestamp for a local resource path.
 /// The timestamp will be appended as ?t=<value> on the next render.
 - (void)setTimestamp:(NSTimeInterval)timestamp forResourcePath:(NSString *)path;
+
+/// Give a local resource path a cache-busting timestamp it has not had: the
+/// current time in whole seconds, or one second past the path's previous
+/// timestamp when the current second is not later than it. Returns the
+/// timestamp.
+- (NSTimeInterval)bumpTimestampForResourcePath:(NSString *)path;
 
 /// Clear all cache-busting timestamps.
 - (void)clearResourceTimestamps;

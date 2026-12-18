@@ -267,6 +267,10 @@ NS_INLINE NSColor *MPGetWebViewBackgroundColor(WebView *webview)
         flags |= HOEDOWN_EXT_MATH;
     if (self.htmlMathJaxInlineDollar)
         flags |= HOEDOWN_EXT_MATH_EXPLICIT;
+
+    // An ATX heading needs a space after its hashes, so "#198" and
+    // "#hashtag" stay text instead of becoming headings.
+    flags |= HOEDOWN_EXT_SPACE_HEADERS;
     return flags;
 }
 
@@ -466,6 +470,7 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
       alignedEditorYs:(NSArray<NSNumber *> **)outEditorYs
      alignedPreviewYs:(NSArray<NSNumber *> **)outPreviewYs;
 - (void)invokeRenderCompletionHandlers;
+- (void)invokeRenderCompletionHandlersAfterTypesetting;
 - (void)willStartPreviewLiveScroll:(NSNotification *)notification;
 - (void)didEndPreviewLiveScroll:(NSNotification *)notification;
 // Commit 6 (gaps 1+3): layout-change sync
@@ -548,12 +553,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         // This closes the stuck-ownership gap on the full-reload path: if reloadFromLoadedString
         // set ownership to Editor, this handler restores quiescent state after rendering
         // completes, allowing forward sync to resume on the next user-initiated scroll.
-        // Placed before invokeRenderCompletionHandlers so completion handlers see reset state.
         strongObj.scrollOwner = MPScrollOwnerNeither;
-
-        // Issue #16: Invoke deferred operation handlers after render completes
-        // (This is called for MathJax rendering completion path)
-        [strongObj invokeRenderCompletionHandlers];
     };
 }
 
@@ -771,6 +771,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 - (void)windowControllerDidLoadNib:(NSWindowController *)controller
 {
     [super windowControllerDidLoadNib:controller];
+    controller.window.toolbarStyle = NSWindowToolbarStyleExpanded;
     [self installFolderSidebarForController:controller];
 
     // All files use their absolute path to keep their window states.
@@ -823,6 +824,23 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     [center addObserver:self selector:@selector(editorSelectionDidChange:)
                    name:NSTextViewDidChangeSelectionNotification
                  object:self.editor];
+    // The editor is not editable while its pane is hidden (see
+    // -splitViewDidResizeSubviews:). An undo or redo replayed through a text
+    // view that is not editable is refused and dropped, so the editor takes
+    // changes for as long as one runs.
+    NSUndoManager *undoManager = self.undoManager;
+    [center addObserver:self selector:@selector(undoManagerWillUndoOrRedo:)
+                   name:NSUndoManagerWillUndoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerWillUndoOrRedo:)
+                   name:NSUndoManagerWillRedoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerDidUndoOrRedo:)
+                   name:NSUndoManagerDidUndoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerDidUndoOrRedo:)
+                   name:NSUndoManagerDidRedoChangeNotification
+                 object:undoManager];
     // Issue #320: Use block-based observer with mainQueue to guarantee
     // main-thread delivery of NSUserDefaultsDidChangeNotification.
     __weak typeof(self) weakSelf = self;
@@ -1379,7 +1397,12 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
         if (end && ![newline characterIsMember:[text characterAtIndex:end - 1]])
         {
             NSRange selection = self.editor.selectedRange;
+            // The editor is not editable while its pane is hidden (see
+            // -splitViewDidResizeSubviews:), and would refuse the insert.
+            BOOL editable = self.editor.editable;
+            self.editor.editable = YES;
             [self.editor insertText:@"\n" replacementRange:NSMakeRange(end, 0)];
+            self.editor.editable = editable;
             self.editor.selectedRange = selection;
         }
     }
@@ -1480,7 +1503,13 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     NSString *content = [[NSString alloc] initWithData:data
                                               encoding:NSUTF8StringEncoding];
     if (!content)
+    {
+        if (outError)
+            *outError = [NSError errorWithDomain:NSCocoaErrorDomain
+                                            code:NSFileReadInapplicableStringEncodingError
+                                        userInfo:@{NSStringEncodingErrorKey: @(NSUTF8StringEncoding)}];
         return NO;
+    }
 
     // Normalize Windows CRLF to LF (Issue #382)
     content = [content stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
@@ -1582,13 +1611,17 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
                 [printDelegate methodSignatureForSelector:printSelector];
             invocation = [NSInvocation invocationWithMethodSignature:signature];
             invocation.target = printDelegate;
-            if (context)
-                [invocation setArgument:&context atIndex:2];
+            invocation.selector = printSelector;
+            // The selector is -document:didPrint:contextInfo:. The document
+            // and the result are filled in when printing finishes.
+            [invocation setArgument:&context atIndex:4];
+            [invocation retainArguments];
         }
+        // -document:didPrint:context: releases the invocation.
         [super printDocumentWithSettings:settings
                           showPrintPanel:showPanel delegate:self
                         didPrintSelector:@selector(document:didPrint:context:)
-                             contextInfo:(void *)invocation];
+                             contextInfo:(__bridge_retained void *)invocation];
     }];
 }
 
@@ -1816,7 +1849,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 - (BOOL)textViewShouldDeleteBackward:(NSTextView *)textView
 {
     NSRange selectedRange = textView.selectedRange;
-    if (self.preferences.editorCompleteMatchingCharacters)
+    if (self.preferences.editorCompleteMatchingCharacters && !selectedRange.length)
     {
         NSUInteger location = selectedRange.location;
         if ([textView deleteMatchingCharactersAround:location])
@@ -1848,10 +1881,10 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     NSLayoutManager *manager = textView.layoutManager;
     NSTextContainer *container = textView.textContainer;
     NSRect targetRect =
-        [manager boundingRectForGlyphRange:NSMakeRange(location, 1)
+        [manager boundingRectForGlyphRange:[manager glyphRangeForCharacterRange:NSMakeRange(location, 1) actualCharacterRange:NULL]
                            inTextContainer:container];
     NSRect currentRect =
-        [manager boundingRectForGlyphRange:NSMakeRange(cur, 1)
+        [manager boundingRectForGlyphRange:[manager glyphRangeForCharacterRange:NSMakeRange(cur, 1) actualCharacterRange:NULL]
                            inTextContainer:container];
     if (targetRect.origin.y != currentRect.origin.y)
         return YES;
@@ -1865,14 +1898,51 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
 - (NSURLRequest *)webView:(WebView *)sender resource:(id)identifier willSendRequest:(NSURLRequest *)request redirectResponse:(NSURLResponse *)redirectResponse fromDataSource:(WebDataSource *)dataSource
 {
-
+    // The MathJax loader is served from the bundle, carrying its "?config=…"
+    // query so MathJax still loads the right combined config.
     if ([[request.URL lastPathComponent] isEqualToString:@"MathJax.js"])
     {
         NSURLComponents *origComps = [NSURLComponents componentsWithURL:[request URL] resolvingAgainstBaseURL:YES];
         NSURLComponents *updatedComps = [NSURLComponents componentsWithURL:[[NSBundle mainBundle] URLForResource:@"MathJax" withExtension:@"js" subdirectory:@"MathJax"] resolvingAgainstBaseURL:NO];
         [updatedComps setQueryItems:[origComps queryItems]];
 
-        request = [NSURLRequest requestWithURL:[updatedComps URL]];
+        return [NSURLRequest requestWithURL:[updatedComps URL]];
+    }
+
+    // The TeX HTML-CSS web fonts also ship in the bundle. Serve them locally too:
+    // without the fonts local, the HTML-CSS output jax waits on a render-time
+    // web-font fetch and, when it times out, falls back to bitmap image fonts
+    // that pixelate on zoom. Any MathJax CDN resource whose path maps to a file
+    // present in the bundle is redirected; the rest (config, jax.js, fontdata.js)
+    // fall through to the CDN unchanged, so this only ever short-circuits a load
+    // to a file that exists. The "?V=…" query is dropped — a file: URL with a
+    // query may not resolve, which would fail the load back into the fallback.
+    NSURL *cdn = [NSURL URLWithString:kMPMathJaxCDN];
+    NSURL *url = request.URL;
+    if (cdn.host.length && [url.host isEqualToString:cdn.host])
+    {
+        // Directory on the CDN that holds MathJax.js, e.g.
+        // "/ajax/libs/mathjax/2.7.3/". The trailing slash keeps a sibling
+        // version directory (…/2.7.30/) from matching this one's prefix.
+        NSString *prefix = [[cdn.path stringByDeletingLastPathComponent]
+                            stringByAppendingString:@"/"];
+        if ([url.path hasPrefix:prefix])
+        {
+            NSString *subpath = [url.path substringFromIndex:prefix.length];
+            NSURL *mathJaxDir =
+                [[NSBundle mainBundle].resourceURL URLByAppendingPathComponent:@"MathJax"];
+            NSURL *local = [mathJaxDir URLByAppendingPathComponent:subpath]
+                .URLByStandardizingPath;
+            // NSURL.path decodes "%2F", so a "..%2F" in the request path
+            // becomes "../" here. Only serve files that stay under MathJax/.
+            NSString *dirPath = [mathJaxDir.URLByStandardizingPath.path
+                                 stringByAppendingString:@"/"];
+            if (subpath.length && [local.path hasPrefix:dirPath] &&
+                [[NSFileManager defaultManager] fileExistsAtPath:local.path])
+            {
+                request = [NSURLRequest requestWithURL:local];
+            }
+        }
     }
 
     return request;
@@ -1926,8 +1996,11 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
     self.renderToWebPending = NO;
 
-    // Issue #16: Invoke deferred operation handlers after render completes
-    [self invokeRenderCompletionHandlers];
+    // Issue #16: Invoke deferred operation handlers after render completes.
+    // Only the main frame counts: a subframe finishes before the main frame's
+    // own resources have loaded.
+    if (frame == sender.mainFrame)
+        [self invokeRenderCompletionHandlersAfterTypesetting];
 
     // Re-apply the preview pane page-size multiplier. WebKit resets the
     // multiplier when a new document loads, so each finished mainFrame load
@@ -2188,7 +2261,21 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     if (self.resourceWatcherSet && baseUrl)
     {
         NSSet *paths = MPLocalFilePathsInHTML(html, baseUrl);
-        [self.resourceWatcherSet updateWatchedPaths:paths];
+        NSSet<NSString *> *newPaths =
+            [self.resourceWatcherSet updateWatchedPaths:paths];
+
+        // Issue #349: This HTML was generated before these files' stamps
+        // were recorded. Stamp them here, so the page never shows a copy
+        // the WebView cached before they were watched.
+        if (newPaths.count)
+        {
+            NSMutableDictionary<NSString *, NSNumber *> *stamps =
+                [NSMutableDictionary dictionary];
+            for (NSString *path in newPaths)
+                stamps[path] =
+                    @([self.renderer bumpTimestampForResourcePath:path]);
+            html = MPApplyCacheBusting(html, stamps, baseUrl);
+        }
     }
 
     // Body-only replacement preserves scroll position, but it also preserves
@@ -2207,7 +2294,12 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     // the async typesetting correctly. Scroll is restored after typesetting completes.
     // Skip DOM replacement if generated page resources changed.
     // Related to issue #325.
-    if (self.isPreviewReady && [self.currentBaseUrl isEqualTo:baseUrl] && !resourcesChanged)
+    // Issue #16: Also skip it while -performAfterRender: handlers are waiting.
+    // They are invoked when a full load finishes, which is after the page's
+    // images and other resources have loaded.
+    BOOL handlersWaiting = self.renderCompletionHandlers.count > 0;
+    if (self.isPreviewReady && [self.currentBaseUrl isEqualTo:baseUrl]
+            && !resourcesChanged && !handlersWaiting)
     {
         DOMDocument *doc = self.preview.mainFrame.DOMDocument;
         DOMNodeList *bodyNodes = [doc getElementsByTagName:@"body"];
@@ -2392,8 +2484,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 - (void)resourceWatcherSet:(MPResourceWatcherSet *)set
      didDetectChangeAtPath:(NSString *)path
 {
-    [self.renderer setTimestamp:[[NSDate date] timeIntervalSince1970]
-               forResourcePath:path];
+    [self.renderer bumpTimestampForResourcePath:path];
     [self.renderer render];
 }
 
@@ -2418,6 +2509,24 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     // notifications from DOM replacement do not trigger syncScrollersReverse
     // while typing. Sync calls are separately gated by the pref.
     _scrollOwner = MPScrollOwnerEditor;
+}
+
+- (void)undoManagerWillUndoOrRedo:(NSNotification *)notification
+{
+    self.editor.editable = YES;
+
+    // An undo or redo that raises ends without its "did" notification.
+    // Restore at the end of the event as well, so a hidden editor is not
+    // left editable past it.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf undoManagerDidUndoOrRedo:nil];
+    });
+}
+
+- (void)undoManagerDidUndoOrRedo:(NSNotification *)notification
+{
+    self.editor.editable = self.editorVisible;
 }
 
 // Issue #452: When the editor has a non-empty selection, show the selection's
@@ -2985,7 +3094,11 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
 - (IBAction)toggleUnderline:(id)sender
 {
-    [self.editor toggleForMarkupPrefix:@"_" suffix:@"_"];
+    // Underscores mean emphasis unless Hoedown's underline extension is enabled.
+    if (self.preferences.extensionUnderline)
+        [self.editor toggleForMarkupPrefix:@"_" suffix:@"_"];
+    else
+        [self.editor toggleForMarkupPrefix:@"<u>" suffix:@"</u>"];
 }
 
 - (IBAction)toggleHighlight:(id)sender
@@ -3159,18 +3272,18 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 
 - (IBAction)toggleOrderedList:(id)sender
 {
-    [self.editor toggleBlockWithPattern:@"^[0-9]+ \\S" prefix:@"1. "];
+    [self.editor toggleBlockWithPattern:@"^[0-9]+\\. (?=\\S)" prefix:@"1. "];
 }
 
 - (IBAction)toggleUnorderedList:(id)sender
 {
     NSString *marker = self.preferences.editorUnorderedListMarker;
-    [self.editor toggleBlockWithPattern:@"^[\\*\\+-] \\S" prefix:marker];
+    [self.editor toggleBlockWithPattern:@"^[\\*\\+-] (?=\\S)" prefix:marker];
 }
 
 - (IBAction)toggleBlockquote:(id)sender
 {
-    [self.editor toggleBlockWithPattern:@"^> \\S" prefix:@"> "];
+    [self.editor toggleBlockWithPattern:@"^> (?=\\S)" prefix:@"> "];
 }
 
 - (IBAction)indent:(id)sender
@@ -3284,15 +3397,14 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     // MPRenderer.render), which the WebView has not cached. This is the same
     // trick used for edited local images (issue #110), and it also forces a
     // refresh even when no file-watcher change event preceded the reload.
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSString *stylePath = MPStylePathForName(self.preferences.htmlStyleName);
     if (stylePath)
-        [self.renderer setTimestamp:now forResourcePath:stylePath];
+        [self.renderer bumpTimestampForResourcePath:stylePath];
     NSString *themePath =
         MPHighlightingThemeURLForName(
             self.preferences.htmlHighlightingThemeName).path;
     if (themePath)
-        [self.renderer setTimestamp:now forResourcePath:themePath];
+        [self.renderer bumpTimestampForResourcePath:themePath];
 
     // Issue #318: Reset the cached resource signature so
     // renderer:didProduceHTMLOutput: sees a change and takes the full HTML
@@ -3349,6 +3461,42 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     {
         handler();
     }
+}
+
+/**
+ * Invokes the queued render completion handlers once the loaded preview has
+ * nothing left to typeset. Called when the main frame finishes loading.
+ */
+- (void)invokeRenderCompletionHandlersAfterTypesetting
+{
+    if (!self.renderCompletionHandlers.count)
+        return;
+    if (!self.preferences.htmlMathJax)
+    {
+        [self invokeRenderCompletionHandlers];
+        return;
+    }
+
+    // MathJax typesets after the page has loaded. Its queue runs the callback
+    // once that is done, or at once when it is idle. A page without MathJax
+    // has nothing to wait for.
+    __weak MPDocument *weakSelf = self;
+    JSContext *context = self.preview.mainFrame.javaScriptContext;
+    context[@"window"][@"__macdownRenderDone"] = ^{
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            [weakSelf invokeRenderCompletionHandlers];
+        }];
+    };
+    [context evaluateScript:
+        @"(function(){"
+        @"  var done = window.__macdownRenderDone;"
+        @"  delete window.__macdownRenderDone;"
+        @"  if(window.MathJax&&MathJax.Hub){"
+        @"    MathJax.Hub.Queue(function(){done();});"
+        @"  } else {"
+        @"    done();"
+        @"  }"
+        @"})();"];
 }
 
 // Issue #649: the preview is not rendered while it is collapsed, so render it
@@ -3429,9 +3577,9 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
             || [changedKey isEqualToString:@"htmlMathJax"]
             || [changedKey isEqualToString:@"htmlMathJaxInlineDollar"])
     {
-        int extensions = pmh_EXT_NOTES;
+        int extensions = pmh_EXT_NONE;
         if (self.preferences.extensionFootnotes)
-            extensions = pmh_EXT_NONE;
+            extensions |= pmh_EXT_NOTES;
         if (self.preferences.htmlMathJax && self.preferences.htmlMathJaxInlineDollar)
             extensions |= pmh_EXT_MATH;
         self.highlighter.extensions = extensions;
@@ -4567,7 +4715,11 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
     {
         id frontMatter = [string frontMatter:NULL];
         if ([frontMatter respondsToSelector:@selector(objectForKey:)])
-            title = [[frontMatter objectForKey:@"title"] description];
+        {
+            id value = [frontMatter objectForKey:@"title"];
+            if ([value isKindOfClass:[NSString class]])
+                title = value;
+        }
     }
     if (title)
         return title;
@@ -4801,16 +4953,13 @@ to link outside that scope.", \
         }
     }
 
-    if (context)
-    {
-        NSInvocation *invocation = (__bridge NSInvocation *)context;
-        if ([invocation isKindOfClass:[NSInvocation class]])
-        {
-            [invocation setArgument:&doc atIndex:0];
-            [invocation setArgument:&ok atIndex:1];
-            [invocation invoke];
-        }
-    }
+    // The context is the invocation retained for this callback in
+    // -printDocumentWithSettings:showPrintPanel:delegate:didPrintSelector:
+    // contextInfo:, or NULL when the caller gave no delegate.
+    NSInvocation *invocation = (__bridge_transfer NSInvocation *)context;
+    [invocation setArgument:&doc atIndex:2];
+    [invocation setArgument:&ok atIndex:3];
+    [invocation invoke];
 }
 
 
@@ -4855,51 +5004,82 @@ to link outside that scope.", \
     if (index < 0)
         return;
 
+    NSString *markdown = self.editor.string;
     NSString *newMarkdown = [MPDocument toggleCheckboxAtIndex:(NSUInteger)index
-                                                   inMarkdown:self.editor.string];
-    if (![newMarkdown isEqualToString:self.editor.string])
+                                                   inMarkdown:markdown];
+
+    // A toggle replaces one character, the checkbox's state. Find it.
+    NSUInteger location = 0;
+    while (location < markdown.length
+           && [markdown characterAtIndex:location]
+               == [newMarkdown characterAtIndex:location])
     {
-        // Preserve cursor position
-        NSRange selectedRange = self.editor.selectedRange;
-
-        // Replace the editor content
-        [self.editor.textStorage beginEditing];
-        [self.editor.textStorage replaceCharactersInRange:NSMakeRange(0, self.editor.string.length)
-                                               withString:newMarkdown];
-        [self.editor.textStorage endEditing];
-
-        // Issue #376: replaceCharactersInRange:withString: leaves the inserted
-        // text carrying character 0's attributes (e.g. a leading heading's font
-        // and color smeared across the whole document). The highlighter only
-        // re-parses on NSTextDidChangeNotification, which this direct textStorage
-        // edit deliberately does not fire ("Gap 10" below) — so re-highlight
-        // explicitly, following -reloadFromLoadedString's programmatic-swap recipe.
-        // (We intentionally skip that path's -readClearTextStylesFromTextView: a
-        // checkbox toggle leaves the font, theme, and default color unchanged, so
-        // the highlighter's clear baselines are still valid.)
-        //
-        // The full-range -clearHighlighting is load-bearing: -parseAndHighlightNow
-        // ultimately calls -applyVisibleRangeHighlighting, which clears and restyles
-        // only the on-screen range. Without a full-document clear first, the heading
-        // smear would persist on any content scrolled off-screen until it next
-        // re-entered the viewport.
-        [self.highlighter clearHighlighting];
-        [self.highlighter parseAndHighlightNow];
-
-        // Gap 10: textStorage editing doesn't fire NSTextDidChangeNotification.
-        // Mirror editorTextDidChange: — trigger render and claim ownership.
-        if (self.needsHtml)
-        {
-            [self.renderer parseAndRenderLater];
-            _scrollOwner = MPScrollOwnerEditor;
-        }
-
-        // Restore cursor position (adjust if needed)
-        if (selectedRange.location <= newMarkdown.length)
-        {
-            self.editor.selectedRange = selectedRange;
-        }
+        location++;
     }
+    if (location < markdown.length)
+    {
+        NSRange range = NSMakeRange(location, 1);
+        [self replaceEditorCharactersInRange:range
+                                  withString:[newMarkdown
+                                                 substringWithRange:range]];
+    }
+}
+
+/**
+ * Replace characters in the editor as an undoable change of the document,
+ * for an edit that does not come from the editor.
+ *
+ * The text storage is edited directly: the editor refuses changes while its
+ * pane is collapsed (-splitViewDidResizeSubviews: makes it non-editable),
+ * which is when the preview is the only way to change the document. The
+ * inverse edit goes to the document's undo manager, which is also the
+ * editor's. That registration is what marks the document edited, and what
+ * keeps the edited state in step with the text through undo and redo, so
+ * there is no -updateChangeCount: here.
+ */
+- (void)replaceEditorCharactersInRange:(NSRange)range
+                            withString:(NSString *)string
+{
+    NSTextStorage *textStorage = self.editor.textStorage;
+    if (NSMaxRange(range) > textStorage.length)
+        return;
+
+    NSString *replaced = [textStorage.string substringWithRange:range];
+    NSRange inverseRange = NSMakeRange(range.location, string.length);
+    // Typing that follows must not join the undo step of typing before
+    // this edit, which is now further down the undo stack.
+    [self.editor breakUndoCoalescing];
+    [[self.undoManager prepareWithInvocationTarget:self]
+        replaceEditorCharactersInRange:inverseRange withString:replaced];
+
+    // Preserve cursor position
+    NSRange selectedRange = self.editor.selectedRange;
+
+    [textStorage beginEditing];
+    [textStorage replaceCharactersInRange:range withString:string];
+    [textStorage endEditing];
+
+    // Issue #376: the highlighter only re-parses on
+    // NSTextDidChangeNotification, which a direct textStorage edit does not
+    // fire ("Gap 10" below), so re-highlight explicitly, following
+    // -reloadFromLoadedString's programmatic-swap recipe. (That path's
+    // -readClearTextStylesFromTextView is skipped: the edit leaves the font,
+    // theme, and default color unchanged, so the highlighter's clear
+    // baselines are still valid.)
+    [self.highlighter clearHighlighting];
+    [self.highlighter parseAndHighlightNow];
+
+    // Gap 10: textStorage editing doesn't fire NSTextDidChangeNotification.
+    // Mirror editorTextDidChange: — trigger render and claim ownership.
+    if (self.needsHtml)
+    {
+        [self.renderer parseAndRenderLater];
+        _scrollOwner = MPScrollOwnerEditor;
+    }
+
+    // Restore cursor position, if it is still inside the text
+    if (selectedRange.location <= textStorage.length)
+        self.editor.selectedRange = selectedRange;
 }
 
 /**
@@ -5250,6 +5430,7 @@ to link outside that scope.", \
         return;
 
     // Read the new content
+    NSString *previousText = [self.markdown copy];
     if (![self readFromData:data ofType:self.fileType error:&error])
         return;
 
@@ -5261,6 +5442,12 @@ to link outside that scope.", \
 
     // Clear the dirty state since we just loaded fresh content
     [self updateChangeCount:NSChangeCleared];
+
+    // The undo and redo stacks hold ranges into the text that was replaced,
+    // so start a fresh history, as -revertToContentsOfURL:ofType:error:
+    // does. A file rewritten with the same text keeps its history.
+    if (![self.markdown isEqualToString:previousText])
+        [self.undoManager removeAllActions];
 
     // Restart file watching (descriptor may have become stale)
     [self startFileWatching];
