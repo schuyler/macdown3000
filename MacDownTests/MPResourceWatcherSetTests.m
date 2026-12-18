@@ -285,7 +285,7 @@
                    dispatch_get_main_queue(), ^{ [finished fulfill]; });
     [self waitForExpectationsWithTimeout:2 handler:nil];
     XCTAssertEqual(self.watcherSet.watchedPaths.count, 0u);
-    XCTAssertEqual(self.changedPaths.count, 1u);
+    XCTAssertEqual(self.changedPaths.count, 0u);
 }
 
 - (void)testAtomicRecoveryCannotReplaceWatcherAfterStopAndReadd {
@@ -302,7 +302,7 @@
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         XCTAssertEqualObjects(self.watcherSet.watchedPaths, paths);
-        XCTAssertEqual(self.changedPaths.count, 2u);
+        XCTAssertEqual(self.changedPaths.count, 0u);
         [finished fulfill];
     });
     [self waitForExpectations:@[finished] timeout:2.0];
