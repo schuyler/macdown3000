@@ -4312,63 +4312,19 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         return 1; // any header level h1-h6
     };
 
+    // Exact linear-space LCS, trimming common edges before subdivision.
     NSUInteger m = editorCount, n = previewCount;
     NSMutableArray<NSNumber *> *alignedEditor = [NSMutableArray array];
     NSMutableArray<NSNumber *> *alignedPreview = [NSMutableArray array];
-
-    // Most edits preserve the type sequence. Avoid building a quadratic matrix.
-    BOOL identical = m == n;
-    for (NSUInteger k = 0; identical && k < m; k++)
-        identical = classOf(editorTypes[k]) == classOf(previewTypes[k]);
-    if (identical)
-    {
-        if (outEditorYs) *outEditorYs = [editorYs copy];
-        if (outPreviewYs) *outPreviewYs = [previewYs copy];
-        return;
-    }
-
-    // Use the simple matrix for small inputs (at most 8 MiB); larger inputs
-    // use exact linear-space LCS, trimming common edges before subdivision.
-    const NSUInteger maxCells = 1024 * 1024;
-    NSUInteger *dp = NULL;
-    if (m < maxCells && n < maxCells && (m + 1) <= maxCells / (n + 1))
-        dp = calloc((m + 1) * (n + 1), sizeof(NSUInteger));
-    if (dp)
-    {
-        NSUInteger stride = n + 1;
-        for (NSUInteger ii = m; ii > 0; ii--)
-            for (NSUInteger jj = n; jj > 0; jj--)
-            {
-                NSUInteger i = ii - 1, j = jj - 1;
-                dp[i * stride + j] = classOf(editorTypes[i]) == classOf(previewTypes[j]) ?
-                    dp[(i + 1) * stride + j + 1] + 1 :
-                    MAX(dp[(i + 1) * stride + j], dp[i * stride + j + 1]);
-            }
-        NSUInteger i = 0, j = 0;
-        while (i < m && j < n)
-        {
-            if (classOf(editorTypes[i]) == classOf(previewTypes[j]))
-            {
-                [alignedEditor addObject:editorYs[i++]];
-                [alignedPreview addObject:previewYs[j++]];
-            }
-            else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) i++;
-            else j++;
-        }
-        free(dp);
-    }
-    else
-    {
-        NSMutableData *editorClasses = [NSMutableData dataWithLength:m];
-        NSMutableData *previewClasses = [NSMutableData dataWithLength:n];
-        uint8_t *ec = editorClasses.mutableBytes, *pc = previewClasses.mutableBytes;
-        for (NSUInteger i = 0; i < m; i++) ec[i] = (uint8_t)classOf(editorTypes[i]);
-        for (NSUInteger j = 0; j < n; j++) pc[j] = (uint8_t)classOf(previewTypes[j]);
-        NSMutableData *forward = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
-        NSMutableData *reverse = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
-        MPAlignReferenceRange(ec, NSMakeRange(0, m), pc, NSMakeRange(0, n),
-            forward.mutableBytes, reverse.mutableBytes, editorYs, previewYs, alignedEditor, alignedPreview);
-    }
+    NSMutableData *editorClasses = [NSMutableData dataWithLength:m];
+    NSMutableData *previewClasses = [NSMutableData dataWithLength:n];
+    uint8_t *ec = editorClasses.mutableBytes, *pc = previewClasses.mutableBytes;
+    for (NSUInteger i = 0; i < m; i++) ec[i] = (uint8_t)classOf(editorTypes[i]);
+    for (NSUInteger j = 0; j < n; j++) pc[j] = (uint8_t)classOf(previewTypes[j]);
+    NSMutableData *forward = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
+    NSMutableData *reverse = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
+    MPAlignReferenceRange(ec, NSMakeRange(0, m), pc, NSMakeRange(0, n),
+        forward.mutableBytes, reverse.mutableBytes, editorYs, previewYs, alignedEditor, alignedPreview);
 
     if (outEditorYs) *outEditorYs = alignedEditor;
     if (outPreviewYs) *outPreviewYs = alignedPreview;
