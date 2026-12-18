@@ -106,11 +106,12 @@
                                         ofType:@"net.daringfireball.markdown"
                                          error:&error];
 
-    // According to the implementation (line 550-551), it returns NO when conversion fails
     XCTAssertFalse(success, @"readFromData:ofType:error: should return NO for invalid UTF-8 data");
-
-    // Note: The current implementation does not set an error when returning NO,
-    // it simply returns NO when [[NSString alloc] initWithData:encoding:] returns nil
+    XCTAssertNotNil(error, @"A failed read must report why");
+    XCTAssertEqualObjects(error.domain, NSCocoaErrorDomain);
+    XCTAssertEqual(error.code, NSFileReadInapplicableStringEncodingError);
+    XCTAssertEqualObjects(error.userInfo[NSStringEncodingErrorKey],
+                          @(NSUTF8StringEncoding));
 }
 
 - (void)testReadFromDataWithCRLFLineEndings

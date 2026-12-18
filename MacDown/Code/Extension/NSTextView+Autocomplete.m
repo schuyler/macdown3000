@@ -347,6 +347,8 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     NSArray *lines = [toProcess componentsSeparatedByString:@"\n"];
 
     BOOL isMarked = YES;
+    NSMutableArray *matchLengths =
+        [NSMutableArray arrayWithCapacity:lines.count];
     for (NSString *line in lines)
     {
         NSRange matchRange =
@@ -357,6 +359,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
             isMarked = NO;
             break;
         }
+        [matchLengths addObject:@(matchRange.length)];
     }
 
     NSUInteger prefixLength = prefix.length;
@@ -370,7 +373,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
         if (!isMarked)
             line = [prefix stringByAppendingString:line];
         else
-            line = [line substringFromIndex:prefixLength];
+            line = [line substringFromIndex:[matchLengths[index] unsignedIntegerValue]];
         [modLines addObject:line];
     }];
 
@@ -389,20 +392,19 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     }
     else
     {
-        if (prefixLength <= selectedRange.location)
-            selectedRange.location -= prefixLength;
-        else    // Underflow.
-            selectedRange.location = 0;
-        if (totalShift - prefixLength <= selectedRange.length)
-            selectedRange.length -= totalShift - prefixLength;
-        else    // Underflow.
-            selectedRange.length = 0;
-
-        if (selectedRange.location < lineRange.location)
+        NSUInteger firstLen = [matchLengths[0] unsignedIntegerValue];
+        NSUInteger removed = 0;
+        NSUInteger lineStart = lineRange.location;
+        for (NSUInteger i = 0; i < lines.count; i++)
         {
-            selectedRange.length -= lineRange.location - selectedRange.location;
-            selectedRange.location = lineRange.location;
+            NSRange marker =
+                NSMakeRange(lineStart, [matchLengths[i] unsignedIntegerValue]);
+            removed += NSIntersectionRange(marker, selectedRange).length;
+            lineStart += [lines[i] length] + 1;
         }
+        selectedRange.location -=
+            MIN(firstLen, selectedRange.location - lineRange.location);
+        selectedRange.length -= removed;
     }
     self.selectedRange = selectedRange;
 }
