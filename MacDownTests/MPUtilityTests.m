@@ -720,6 +720,40 @@
         options:kYAMLReadOptionStringScalars error:NULL]);
 }
 
+- (void)testYAMLRejectsExponentialAliasGraph {
+    NSMutableString *yaml = [NSMutableString stringWithString:@"n0: &n0 [x, x]\n"];
+    for (NSUInteger i = 1; i <= 18; i++)
+        [yaml appendFormat:@"n%lu: &n%lu [*n%lu, *n%lu]\n", i, i, i - 1, i - 1];
+    [yaml appendString:@"title: *n18\n"];
+    NSError *error = nil;
+    XCTAssertNil([YAMLSerialization objectWithYAMLString:yaml
+        options:kYAMLReadOptionStringScalars error:&error]);
+    XCTAssertEqual(error.code, kYAMLErrorInvalidYamlObject);
+}
+
+- (void)testYAMLRejectsScalarAmplificationThroughAliases {
+    NSMutableString *yaml = [NSMutableString stringWithString:@"scalar: &s '"];
+    [yaml appendString:[@"" stringByPaddingToLength:65536 withString:@"x" startingAtIndex:0]];
+    [yaml appendString:@"'\ntitle: [*s"];
+    for (NSUInteger i = 1; i < 300; i++)
+        [yaml appendString:@", *s"];
+    [yaml appendString:@"]\n"];
+    NSError *error = nil;
+    XCTAssertNil([YAMLSerialization objectWithYAMLString:yaml
+        options:kYAMLReadOptionStringScalars error:&error]);
+    XCTAssertEqual(error.code, kYAMLErrorInvalidYamlObject);
+}
+
+- (void)testYAMLAliasChainDepthLimitAppliesToMemoizedAliases {
+    NSMutableString *yaml = [NSMutableString stringWithString:@"n0: &n0 x\n"];
+    for (NSUInteger i = 1; i <= 260; i++)
+        [yaml appendFormat:@"n%lu: &n%lu [*n%lu]\n", i, i, i - 1];
+    NSError *error = nil;
+    XCTAssertNil([YAMLSerialization objectWithYAMLString:yaml
+        options:kYAMLReadOptionStringScalars error:&error]);
+    XCTAssertEqual(error.code, kYAMLErrorInvalidYamlObject);
+}
+
 - (void)testYAMLWriterPreservesUnicodeAndEmitsEachDocument {
     NSError *error = nil;
     NSArray *documents = @[@{@"title": @"é漢😀"}, @{@"title": @"second"}];
