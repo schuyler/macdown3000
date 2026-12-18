@@ -15,6 +15,7 @@
 #if ENABLE_QUICKLOOK_TESTS
 
 // Import from MacDownCore (add MacDownCore to header search paths in Xcode)
+#import <hoedown/document.h>
 #import "MPQuickLookPreferences.h"
 #import "MPQuickLookRenderer.h"
 
@@ -213,6 +214,13 @@
     // Should return a valid integer (could be 0 or non-zero)
     XCTAssertTrue(flags >= 0,
                   @"Extension flags should return a non-negative integer");
+}
+
+- (void)testExtensionFlagsRequireSpaceInATXHeadings
+{
+    MPQuickLookPreferences *prefs = [MPQuickLookPreferences sharedPreferences];
+    XCTAssertTrue([prefs extensionFlags] & HOEDOWN_EXT_SPACE_HEADERS,
+                  @"Quick Look should require a space after # in headings");
 }
 
 
