@@ -15,7 +15,6 @@
 #import "MPRenderer.h"
 #import "MPEditorView.h"
 #import "HGMarkdownHighlighter.h"
-#import "pmh_parser.h"
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <WebKit/WebKit.h>
 #import <sys/stat.h>
@@ -30,9 +29,6 @@
 @property (weak) MPEditorView *editor;
 @property (copy) NSString *loadedString;
 - (void)reloadFromLoadedString;
-- (void)setupEditor:(NSString *)changedKey;
-- (IBAction)toggleUnderline:(id)sender;
-- (BOOL)textViewShouldMoveToLeftEndOfLine:(NSTextView *)textView;
 @property (nonatomic) BOOL isPreviewReady;
 @property (nonatomic) BOOL alreadyRenderingInWeb;
 @property (nonatomic) BOOL renderToWebPending;
@@ -62,14 +58,6 @@
 
 @interface MPRenderer (LifecycleTesting)
 - (void)parseMarkdown:(NSString *)markdown;
-@end
-
-@interface MPRenderer (DocumentActionTesting)
-- (void)parseMarkdown:(NSString *)markdown;
-@end
-
-@interface HGMarkdownHighlighter (DocumentFootnoteTesting)
-- (pmh_element **)parseText:(NSString *)markdown;
 @end
 
 // Spy renderer: records whether parseAndRenderNow was called without

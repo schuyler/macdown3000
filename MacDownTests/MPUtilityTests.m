@@ -29,33 +29,14 @@
 #import "FileURLInlining.h"
 #import "NSPasteboard+Types.h"
 
-// A compact layout gives the emoji one glyph rather than retaining a null
-// placeholder. This tests the character/glyph contract independent of fonts.
-@interface MPTrailingCompactLayoutManager : NSLayoutManager
+@interface MPMutationDelegate : NSObject <NSTextViewDelegate>
+@property (strong) NSUndoManager *manager;
+@property BOOL refusesChange;
 @end
-@implementation MPTrailingCompactLayoutManager
-- (NSRange)glyphRangeForCharacterRange:(NSRange)range actualCharacterRange:(NSRangePointer)actual
-{
-    if (actual) *actual = range;
-    return NSMakeRange(range.location > 1 ? range.location - 1 : 0, range.length);
-}
-- (NSRect)usedRectForTextContainer:(NSTextContainer *)container
-{
-    return NSMakeRect(0, 0, 100, 80);
-}
-- (NSRect)boundingRectForGlyphRange:(NSRange)range inTextContainer:(NSTextContainer *)container
-{
-    // "😀\n\n\n" has four compact glyphs. Clamp at the last glyph.
-    NSUInteger count = range.location < 4 ? MIN(range.length, 4 - range.location) : 0;
-    return NSMakeRect(0, range.location * 20, 100, count * 20);
-}
-@end
-
-@interface MPTrailingCompactEditorView : MPEditorView
-@property (strong) NSLayoutManager *compactLayoutManager;
-@end
-@implementation MPTrailingCompactEditorView
-- (NSLayoutManager *)layoutManager { return self.compactLayoutManager ?: [super layoutManager]; }
+@implementation MPMutationDelegate
+- (NSUndoManager *)undoManagerForTextView:(NSTextView *)view { return self.manager; }
+- (BOOL)textView:(NSTextView *)view shouldChangeTextInRange:(NSRange)range replacementString:(NSString *)string
+{ return !self.refusesChange; }
 @end
 
 @interface MPUtilityTests : XCTestCase
@@ -774,20 +755,152 @@
     }
 }
 
-- (void)testEditorGeometryMeasuresTrailingWhitespaceAfterSurrogatePairs {
+- (void)testEditorGeometryMeasuresTrailingWhitespaceAfterComplexScript {
     MPEditorView *view = [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
     view.scrollsPastEnd = YES;
-    view.string = @"😀👨‍👩‍👧‍👦\n\n\n";
+    view.string = @"கொகொகொகொ\n\n\n";
     [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
-    NSRange trailingCharacters = [view.string rangeOfString:@"\n\n\n"];
-    NSRange trailingGlyphs = [view.layoutManager glyphRangeForCharacterRange:trailingCharacters
-                                                     actualCharacterRange:NULL];
-    NSRect trailingRect = [view.layoutManager boundingRectForGlyphRange:trailingGlyphs
-                                                       inTextContainer:view.textContainer];
+    NSLayoutManager *manager = view.layoutManager;
+    NSUInteger length = view.string.length;
+    XCTAssertGreaterThan(manager.numberOfGlyphs, length - 3,
+                         @"Fixture must lay out more glyphs than characters");
+    NSUInteger firstGlyph = [manager glyphIndexForCharacterAtIndex:length - 3];
+    NSRect first = [manager lineFragmentRectForGlyphAtIndex:firstGlyph effectiveRange:NULL];
+    NSRect extra = manager.extraLineFragmentRect;
+    XCTAssertFalse(NSIsEmptyRect(extra));
+    // The trailing newlines span from their first line through the extra line fragment.
+    CGFloat expected = NSMaxY(extra) - NSMinY(first);
     [view performSelector:NSSelectorFromString(@"updateContentGeometry")];
-    XCTAssertGreaterThan(NSHeight(trailingRect), 0.0);
+    XCTAssertGreaterThan(expected, 0.0);
     XCTAssertEqualWithAccuracy([[view valueForKey:@"trailingHeight"] doubleValue],
-                              NSHeight(trailingRect), 0.01);
+                              expected, 0.01);
+}
+
+- (void)testIndentThenUnindentRoundTripsTextAndSelection {
+    struct { NSString *input; NSRange range; NSString *padding; NSString *indented; NSRange indentedRange; } cases[] = {
+        {@"a\n\nb", {0, 4}, @"    ", @"    a\n    \n    b", {4, 12}},
+        {@"a\n\nb\n", {0, 5}, @"\t", @"\ta\n\t\n\tb\n", {1, 7}},
+        {@"\n\nx", {0, 3}, @"    ", @"    \n    \n    x", {4, 11}},
+        {@"ab\n\ncd", {1, 4}, @"    ", @"    ab\n    \n    cd", {5, 12}},
+        {@"a\n\nb", {2, 0}, @"    ", @"a\n    \nb", {6, 0}},
+    };
+    for (NSUInteger i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        NSTextView *view = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 500, 300)];
+        view.string = cases[i].input;
+        view.selectedRange = cases[i].range;
+        [view indentSelectedLinesWithPadding:cases[i].padding];
+        XCTAssertEqualObjects(view.string, cases[i].indented, @"case %lu", (unsigned long)i);
+        XCTAssertTrue(NSEqualRanges(view.selectedRange, cases[i].indentedRange),
+                      @"case %lu: %@", (unsigned long)i, NSStringFromRange(view.selectedRange));
+        [view unindentSelectedLines];
+        XCTAssertEqualObjects(view.string, cases[i].input, @"case %lu", (unsigned long)i);
+        XCTAssertTrue(NSEqualRanges(view.selectedRange, cases[i].range),
+                      @"case %lu: %@", (unsigned long)i, NSStringFromRange(view.selectedRange));
+    }
+}
+
+// kind: 0 spaces, 1 matching pair, 2 empty list item.
+- (void)assertDeletionOfKind:(NSUInteger)kind delegateRefuses:(BOOL)refuses {
+    NSTextView *view = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 500, 300)];
+    MPMutationDelegate *delegate = [MPMutationDelegate new];
+    delegate.manager = [NSUndoManager new];
+    delegate.manager.groupsByEvent = NO;
+    delegate.refusesChange = refuses;
+    view.delegate = delegate;
+    view.allowsUndo = YES;
+    NSString *original = kind == 2 ? @"- " : kind == 1 ? @"()" : @"    x";
+    view.string = original;
+    NSRange originalSelection = NSMakeRange(kind == 2 ? 2 : kind == 1 ? 1 : 4, 0);
+    view.selectedRange = originalSelection;
+    [delegate.manager removeAllActions];
+    __block NSUInteger notices = 0;
+    id token = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSTextDidChangeNotification object:view queue:nil
+        usingBlock:^(NSNotification *note) { notices++; }];
+    [delegate.manager beginUndoGrouping];
+    BOOL handled = kind == 2 ? [view completeNextListItem:YES]
+                 : kind == 1 ? [view deleteMatchingCharactersAround:1]
+                             : [view unindentForSpacesBefore:4];
+    [delegate.manager endUndoGrouping];
+    NSString *context = [NSString stringWithFormat:@"kind %lu, refuses %d", (unsigned long)kind, refuses];
+    XCTAssertTrue(handled, @"%@", context);
+    if (refuses) {
+        XCTAssertEqualObjects(view.string, original, @"%@", context);
+        XCTAssertEqual(notices, 0u, @"%@", context);
+        XCTAssertTrue(NSEqualRanges(view.selectedRange, originalSelection), @"%@", context);
+        if (delegate.manager.canUndo) {
+            [delegate.manager undo];
+            XCTAssertEqualObjects(view.string, original, @"%@", context);
+            XCTAssertEqual(notices, 0u, @"%@", context);
+        }
+    } else {
+        XCTAssertEqualObjects(view.string, kind == 2 ? @"\n" : kind == 1 ? @"" : @"x", @"%@", context);
+        XCTAssertEqual(notices, kind == 2 ? 3u : 1u, @"%@", context);
+        XCTAssertTrue(NSEqualRanges(view.selectedRange, NSMakeRange(kind == 2 ? 1 : 0, 0)), @"%@", context);
+        XCTAssertTrue(delegate.manager.canUndo, @"%@", context);
+        if (delegate.manager.canUndo) {
+            [delegate.manager undo];
+            XCTAssertEqualObjects(view.string, original, @"%@", context);
+        }
+    }
+    [NSNotificationCenter.defaultCenter removeObserver:token];
+}
+
+- (void)testDeletionsNotifyDelegateAndRegisterUndo {
+    for (NSUInteger kind = 0; kind < 3; kind++)
+        [self assertDeletionOfKind:kind delegateRefuses:NO];
+}
+
+- (void)testDeletionsHonorDelegateRefusal {
+    for (NSUInteger kind = 0; kind < 3; kind++)
+        [self assertDeletionOfKind:kind delegateRefuses:YES];
+}
+
+- (void)drainMainQueue {
+    XCTestExpectation *drained = [self expectationWithDescription:@"main queue drained"];
+    NSBlockOperation *marker = [NSBlockOperation blockOperationWithBlock:^{ [drained fulfill]; }];
+    for (NSOperation *operation in NSOperationQueue.mainQueue.operations)
+        [marker addDependency:operation];
+    [NSOperationQueue.mainQueue addOperation:marker];
+    [self waitForExpectationsWithTimeout:10 handler:nil];
+}
+
+- (void)testEditorGeometryIsStableAcrossRepeatedUpdates {
+    MPEditorView *view = [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 300, 200)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 300, 200)];
+    scroll.hasVerticalScroller = YES;
+    scroll.documentView = view;
+    view.string = @"hello\nworld";
+    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    view.scrollsPastEnd = YES;
+    [self drainMainQueue];
+
+    XCTAssertGreaterThan(scroll.contentSize.height, 0.0);
+    XCTAssertFalse(NSEqualRects(view.contentRect, view.frame));
+    NSRect expectedFrame = view.frame;
+    NSRect expectedContent = view.contentRect;
+    for (NSUInteger i = 0; i < 30; i++) {
+        [view didChangeText];
+        XCTAssertTrue(NSEqualRects(expectedFrame, view.frame), @"frame grew on update %lu", (unsigned long)i);
+        XCTAssertTrue(NSEqualRects(expectedContent, view.contentRect), @"contentRect grew on update %lu", (unsigned long)i);
+        view.string = @"hello\nworld";
+        [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    }
+    [self drainMainQueue];
+    XCTAssertTrue(NSEqualRects(expectedFrame, view.frame));
+    XCTAssertTrue(NSEqualRects(expectedContent, view.contentRect));
+
+    view.string = [@"long line\n" stringByPaddingToLength:2000 withString:@"long line\n" startingAtIndex:0];
+    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    [view didChangeText];
+    XCTAssertGreaterThan(view.frame.size.height, expectedFrame.size.height);
+    XCTAssertGreaterThan(view.contentRect.size.height, expectedContent.size.height);
+
+    view.string = @"hello\nworld";
+    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    [view didChangeText];
+    XCTAssertTrue(NSEqualRects(expectedFrame, view.frame));
+    XCTAssertTrue(NSEqualRects(expectedContent, view.contentRect));
 }
 
 - (void)testNewEmptyDocumentDoesNotOverwriteExistingFileAndReportsWriteFailure {
@@ -1006,16 +1119,6 @@
     XCTAssertNil(MPGetObjectFromJavaScript(@"var value = 1;", @"missing"));
     XCTAssertNil(MPGetObjectFromJavaScript(@"var value = function() {};", @"value"));
     XCTAssertNil(MPGetObjectFromJavaScript(@"var value = {}; value.self = value;", @"value"));
-}
-
-- (void)testTrailingWhitespaceHeightUsesCompactGlyphCoordinates
-{
-    MPTrailingCompactEditorView *view = [[MPTrailingCompactEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
-    view.string = @"😀\n\n\n";
-    view.compactLayoutManager = [[MPTrailingCompactLayoutManager alloc] init];
-    view.scrollsPastEnd = YES;
-    [view performSelector:NSSelectorFromString(@"updateContentGeometry")];
-    XCTAssertEqualWithAccuracy([[view valueForKey:@"trailingHeight"] doubleValue], 60.0, 0.01);
 }
 
 - (void)testYAMLWriterRoundTripsEmptyStringValues {

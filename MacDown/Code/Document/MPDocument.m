@@ -5064,7 +5064,6 @@ to link outside that scope.", \
 }
 
 
-// NSDocument's completion convention is (document, success, context), after self/_cmd.
 - (void)document:(NSDocument *)doc didPrint:(BOOL)ok context:(void *)context
 {
     if ([doc respondsToSelector:@selector(setPrinting:)])
