@@ -725,7 +725,7 @@ For each test:
    - Check for lag or delays in rendering
 
 3. **Cross-Platform (if applicable):**
-   - Test on different macOS versions (10.14+)
+   - Test on different macOS versions (11.0+)
    - Test with different display resolutions
    - Verify on both retina and non-retina displays
 

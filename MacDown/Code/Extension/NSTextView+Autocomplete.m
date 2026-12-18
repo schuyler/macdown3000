@@ -56,6 +56,22 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 @implementation NSTextView (Autocomplete)
 
+/** Commits text an input method has marked, as confirming it would.
+ *
+ * Called before a command edits the text, so the edit works on committed
+ * text. The input context hears that the composition ended only when this
+ * view is the key window's first responder, the only time it is active.
+ */
+- (void)commitMarkedText
+{
+    if (!self.hasMarkedText)
+        return;
+    [self unmarkText];
+    NSWindow *window = self.window;
+    if (window.isKeyWindow && window.firstResponder == self)
+        [self.inputContext discardMarkedText];
+}
+
 - (BOOL)substringInRange:(NSRange)range isSurroundedByPrefix:(NSString *)prefix
                   suffix:(NSString *)suffix
 {
@@ -299,6 +315,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 - (BOOL)toggleForMarkupPrefix:(NSString *)prefix suffix:(NSString *)suffix
 {
+    [self commitMarkedText];
     NSRange range = self.selectedRange;
     NSString *selection = [self.string substringWithRange:range];
     BOOL isOn = NO;
@@ -329,6 +346,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 - (void)toggleBlockWithPattern:(NSString *)pattern prefix:(NSString *)prefix
 {
+    [self commitMarkedText];
     NSRegularExpression *regex =
         [[NSRegularExpression alloc] initWithPattern:pattern options:0
                                                error:NULL];
@@ -347,6 +365,8 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     NSArray *lines = [toProcess componentsSeparatedByString:@"\n"];
 
     BOOL isMarked = YES;
+    NSMutableArray *matchLengths =
+        [NSMutableArray arrayWithCapacity:lines.count];
     for (NSString *line in lines)
     {
         NSRange matchRange =
@@ -357,6 +377,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
             isMarked = NO;
             break;
         }
+        [matchLengths addObject:@(matchRange.length)];
     }
 
     NSUInteger prefixLength = prefix.length;
@@ -370,7 +391,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
         if (!isMarked)
             line = [prefix stringByAppendingString:line];
         else
-            line = [line substringFromIndex:prefixLength];
+            line = [line substringFromIndex:[matchLengths[index] unsignedIntegerValue]];
         [modLines addObject:line];
     }];
 
@@ -389,26 +410,26 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     }
     else
     {
-        if (prefixLength <= selectedRange.location)
-            selectedRange.location -= prefixLength;
-        else    // Underflow.
-            selectedRange.location = 0;
-        if (totalShift - prefixLength <= selectedRange.length)
-            selectedRange.length -= totalShift - prefixLength;
-        else    // Underflow.
-            selectedRange.length = 0;
-
-        if (selectedRange.location < lineRange.location)
+        NSUInteger firstLen = [matchLengths[0] unsignedIntegerValue];
+        NSUInteger removed = 0;
+        NSUInteger lineStart = lineRange.location;
+        for (NSUInteger i = 0; i < lines.count; i++)
         {
-            selectedRange.length -= lineRange.location - selectedRange.location;
-            selectedRange.location = lineRange.location;
+            NSRange marker =
+                NSMakeRange(lineStart, [matchLengths[i] unsignedIntegerValue]);
+            removed += NSIntersectionRange(marker, selectedRange).length;
+            lineStart += [lines[i] length] + 1;
         }
+        selectedRange.location -=
+            MIN(firstLen, selectedRange.location - lineRange.location);
+        selectedRange.length -= removed;
     }
     self.selectedRange = selectedRange;
 }
 
 - (void)indentSelectedLinesWithPadding:(NSString *)padding
 {
+    [self commitMarkedText];
     NSString *content = self.string;
     NSRange selectedRange = self.selectedRange;
     NSRange lineRange = [content lineRangeForRange:selectedRange];
@@ -441,6 +462,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 
 - (void)unindentSelectedLines
 {
+    [self commitMarkedText];
     NSString *content = self.string;
     NSRange selectedRange = self.selectedRange;
     NSRange lineRange = [content lineRangeForRange:selectedRange];
@@ -677,6 +699,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
 - (void)makeHeaderForSelectedLinesWithLevel:(NSUInteger)level
 {
     NSAssert(level <= 6, @"Should be 1-6, or 0 (convert to paragraph).");
+    [self commitMarkedText];
     NSString *content = self.string;
     NSRange selectedRange = self.selectedRange;
     NSRange lineRange = [content lineRangeForRange:selectedRange];
