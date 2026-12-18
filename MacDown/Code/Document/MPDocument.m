@@ -771,6 +771,7 @@ static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outL
 - (void)windowControllerDidLoadNib:(NSWindowController *)controller
 {
     [super windowControllerDidLoadNib:controller];
+    controller.window.toolbarStyle = NSWindowToolbarStyleExpanded;
     [self installFolderSidebarForController:controller];
 
     // All files use their absolute path to keep their window states.

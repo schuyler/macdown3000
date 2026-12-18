@@ -1032,6 +1032,19 @@
     XCTAssertEqualObjects(doc.workspaceRootURL, root);
 }
 
+#pragma mark - Window Toolbar Style
+
+- (void)testDocumentWindowUsesExpandedToolbarStyle
+{
+    MPDocument *document = [[MPDocument alloc] init];
+    [document makeWindowControllers];
+    NSWindow *window = document.windowControllers.firstObject.window;
+
+    XCTAssertEqual(window.toolbarStyle, NSWindowToolbarStyleExpanded);
+
+    [document close];
+}
+
 #pragma mark - Initial Renderer Flags (Issue #21)
 
 // A document's renderer must carry the preference-derived renderer flags from
