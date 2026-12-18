@@ -28,11 +28,22 @@ static NSString *MPDecodeHTMLURL(NSString *url)
 // Normalize before either Foundation parser sees the URL. Older macOS rejects
 // raw spaces and Unicode in NSURLComponents, even when path resolution recovers.
 // Keep URL delimiters and existing escapes so query/fragment semantics survive.
+// A "%" that does not start an escape (e.g. "50%off.png") is encoded, since
+// older macOS also rejects invalid escapes.
 static NSString *MPEncodedHTMLURL(NSString *url)
 {
+    static NSRegularExpression *strayPercent = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        strayPercent = [NSRegularExpression
+            regularExpressionWithPattern:@"%(?![0-9A-Fa-f]{2})" options:0 error:NULL];
+    });
+    NSString *decoded = MPDecodeHTMLURL(url);
+    decoded = [strayPercent stringByReplacingMatchesInString:decoded options:0
+        range:NSMakeRange(0, decoded.length) withTemplate:@"%25"];
     NSMutableCharacterSet *allowed = [[NSCharacterSet URLFragmentAllowedCharacterSet] mutableCopy];
     [allowed addCharactersInString:@"%?#"];
-    return [MPDecodeHTMLURL(url) stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+    return [decoded stringByAddingPercentEncodingWithAllowedCharacters:allowed];
 }
 
 static NSString *MPResolveLocalPath(NSString *url, NSURL *baseURL)
@@ -132,13 +143,10 @@ NSString *MPApplyCacheBusting(NSString *html, NSDictionary<NSString *, NSNumber 
         [items addObject:[NSURLQueryItem queryItemWithName:@"t"
             value:[NSString stringWithFormat:@"%ld", (long)timestamp.doubleValue]]];
         components.queryItems = items;
-        // NSURLComponents preserves apostrophes in URLs. Escape for the HTML
-        // attribute as well as for the URL, regardless of its quote delimiter.
+        // NSURLComponents leaves "&" and apostrophes unencoded. Escape them for
+        // the HTML attribute, regardless of its quote delimiter.
         NSString *busted = [components.string stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
-        busted = [busted stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
         busted = [busted stringByReplacingOccurrencesOfString:@"'" withString:@"&#39;"];
-        busted = [busted stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
-        busted = [busted stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
         [result replaceCharactersInRange:urlRange withString:busted];
     }
 
