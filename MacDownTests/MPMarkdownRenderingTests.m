@@ -10,6 +10,7 @@
 #import <hoedown/document.h>
 #import "MPRendererTestHelpers.h"
 #import "hoedown_html_patch.h"
+#import "MPPreferences.h"
 
 // Uncomment to regenerate golden files
 // #define REGENERATE_GOLDEN_FILES
@@ -675,7 +676,8 @@
 {
     // Test edge cases like empty input, special characters, etc.
     int extFlags = HOEDOWN_EXT_TABLES |
-                   HOEDOWN_EXT_FENCED_CODE;
+                   HOEDOWN_EXT_FENCED_CODE |
+                   HOEDOWN_EXT_SPACE_HEADERS;
     int rendFlags = 0;
 
     [self verifyGoldenFile:@"edge-cases"
@@ -1338,6 +1340,81 @@
                             rendererFlags:0];
     XCTAssertNotNil(html,
                   @"Empty heading with TOC enabled must render without crashing.");
+}
+
+#pragma mark - ATX Heading Requires a Space
+
+/**
+ * Render with the extension flags the app itself uses, so these tests fail if
+ * the production flag builder stops requiring a space after the hashes.
+ */
+- (NSString *)renderWithProductionFlags:(NSString *)markdown
+{
+    int flags = [MPPreferences sharedInstance].extensionFlags;
+    return [self renderMarkdown:markdown
+                 withExtensions:flags
+                  rendererFlags:0];
+}
+
+- (void)testProductionFlagsRequireSpaceInATXHeadings
+{
+    int flags = [MPPreferences sharedInstance].extensionFlags;
+    XCTAssertTrue(flags & HOEDOWN_EXT_SPACE_HEADERS,
+                  @"The app's extension flags must require a space after #");
+}
+
+- (void)testHashFollowedByTextIsNotAHeading
+{
+    NSString *html = [self renderWithProductionFlags:@"#198 fixed\n"];
+    XCTAssertTrue([html containsString:@"<p>#198 fixed</p>"], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testWrappedLineStartingWithIssueNumberStaysInParagraph
+{
+    NSString *html =
+        [self renderWithProductionFlags:@"Reported in\n#198 and fixed later\n"];
+    NSString *expected = @"<p>Reported in\n#198 and fixed later</p>";
+    XCTAssertTrue([html containsString:expected], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testIssueNumberInBlockquoteIsNotAHeading
+{
+    NSString *html = [self renderWithProductionFlags:@"> #198 fixed\n"];
+    XCTAssertTrue([html containsString:@"<p>#198 fixed</p>"], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testATXHeadingsWithSpaceStillRender
+{
+    XCTAssertTrue([[self renderWithProductionFlags:@"# Title\n"]
+                   containsString:@"<h1"]);
+    XCTAssertTrue([[self renderWithProductionFlags:@"### Three\n"]
+                   containsString:@"<h3"]);
+    XCTAssertTrue([[self renderWithProductionFlags:@"# Title #\n"]
+                   containsString:@"<h1"]);
+}
+
+- (void)testATXHeadingWithTabStillRenders
+{
+    // Hoedown expands tabs before checking for the space.
+    NSString *html = [self renderWithProductionFlags:@"#\tTitle\n"];
+    XCTAssertTrue([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testRealHeadingAfterIssueNumberLineStillRenders
+{
+    NSString *html = [self renderWithProductionFlags:@"#198 notes\n\n# Real\n"];
+    XCTAssertTrue([html containsString:@"<p>#198 notes</p>"], @"%@", html);
+    XCTAssertTrue([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testSevenHashesIsNotAHeading
+{
+    NSString *html = [self renderWithProductionFlags:@"####### seven\n"];
+    XCTAssertTrue([html containsString:@"<p>####### seven</p>"], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h"], @"%@", html);
 }
 
 @end

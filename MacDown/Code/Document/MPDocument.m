@@ -267,6 +267,10 @@ NS_INLINE NSColor *MPGetWebViewBackgroundColor(WebView *webview)
         flags |= HOEDOWN_EXT_MATH;
     if (self.htmlMathJaxInlineDollar)
         flags |= HOEDOWN_EXT_MATH_EXPLICIT;
+
+    // An ATX heading needs a space after its hashes, so "#198" and
+    // "#hashtag" stay text instead of becoming headings.
+    flags |= HOEDOWN_EXT_SPACE_HEADERS;
     return flags;
 }
 
