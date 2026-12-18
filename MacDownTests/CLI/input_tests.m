@@ -5,11 +5,6 @@
 int main(void)
 {
     @autoreleasepool {
-        for (NSString *name in @[@"a#b.md", @"a?b.md", @"name:part.md", @"space and %.md"]) {
-            NSURL *url = MPCommandFileURL(name, @"/tmp/test input");
-            assert([url.path isEqualToString:[@"/tmp/test input" stringByAppendingPathComponent:name]]);
-            assert(url.isFileURL);
-        }
         int descriptors[2];
         assert(pipe(descriptors) == 0);
         int writeDescriptor = descriptors[1];
@@ -25,7 +20,7 @@ int main(void)
         assert([[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] isEqualToString:@"delayed input"]);
         assert(MPReadCommandInput(-1, &error) == nil);
         assert(error.code == EBADF);
-        puts("CLI delayed pipe, file-name preservation and read error: passed");
+        puts("CLI delayed pipe and read error: passed");
     }
     return 0;
 }

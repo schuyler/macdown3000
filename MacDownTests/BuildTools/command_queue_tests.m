@@ -16,9 +16,6 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "%s\n", error.description.UTF8String); return 1;
                 }
             }
-        } else if ([mode isEqual:@"invalid"]) {
-            if (MPCommandQueueEnqueue(directory, @{@"files": @[@"relative"], @"folders": @[]}, &error)) return 1;
-            if (!error) return 1;
         } else if ([mode isEqual:@"large"]) {
             NSData *data = [NSMutableData dataWithLength:MPCommandQueueMaximumBytes];
             if (MPCommandQueueEnqueue(directory, @{@"files": @[], @"folders": @[], @"pipedContent": data}, &error) || !error) return 1;

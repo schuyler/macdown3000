@@ -27,10 +27,3 @@ NS_INLINE NSData *MPReadCommandInput(int descriptor, NSError **error)
         }
     }
 }
-
-NS_INLINE NSURL *MPCommandFileURL(NSString *argument, NSString *directory)
-{
-    NSString *path = argument.stringByExpandingTildeInPath;
-    if (!path.isAbsolutePath) path = [directory stringByAppendingPathComponent:path];
-    return [NSURL fileURLWithPath:path.stringByStandardizingPath];
-}

@@ -37,6 +37,7 @@ int main(int argc, const char * argv[])
         // Collect one invocation as one request. Concurrent invocations append
         // under the same filesystem lock used by the application consumer.
         NSString *pwd = [NSFileManager defaultManager].currentDirectoryPath;
+        NSURL *pwdUrl = [NSURL fileURLWithPath:pwd isDirectory:YES];
         NSFileManager *fm = [NSFileManager defaultManager];
         NSMutableOrderedSet<NSURL *> *fileURLs = [NSMutableOrderedSet orderedSet];
         NSMutableOrderedSet<NSURL *> *folderURLs = [NSMutableOrderedSet orderedSet];
@@ -44,7 +45,7 @@ int main(int argc, const char * argv[])
         {
             if (!arg.length || [arg isEqualToString:@"-"])
                 continue;
-            NSURL *url = MPCommandFileURL(arg, pwd);
+            NSURL *url = [NSURL fileURLWithPath:arg relativeToURL:pwdUrl];
             BOOL isDir = NO;
             if ([fm fileExistsAtPath:url.path isDirectory:&isDir] && isDir)
                 [folderURLs addObject:url];

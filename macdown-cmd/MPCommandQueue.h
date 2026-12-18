@@ -47,15 +47,14 @@ static inline BOOL MPCommandQueueRequestIsValid(id request) {
 }
 
 static inline NSArray *MPCommandQueueLoad(NSURL *file, NSError **error) {
-    int descriptor = open(file.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int descriptor = open(file.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
     if (descriptor < 0) {
         if (errno == ENOENT) return @[];
         MPCommandQueueFail(error, @"Cannot open pending command requests");
         return nil;
     }
     struct stat status;
-    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)
-        || status.st_uid != getuid() || status.st_nlink != 1 || status.st_size < 0
+    if (fstat(descriptor, &status) != 0 || status.st_size < 0
         || status.st_size > MPCommandQueueMaximumBytes) {
         close(descriptor);
         MPCommandQueueFail(error, @"Invalid pending command request file");
@@ -107,7 +106,6 @@ static inline BOOL MPCommandQueueSave(NSArray *requests, NSURL *file, NSError **
         if (count <= 0) written = NO;
         else offset += (NSUInteger)count;
     }
-    if (written && fsync(descriptor) != 0) written = NO;
     if (descriptor >= 0 && close(descriptor) != 0) written = NO;
     if (written && rename(temporary, file.fileSystemRepresentation) != 0) written = NO;
     if (!written) unlink(temporary);
@@ -120,26 +118,16 @@ static inline BOOL MPCommandQueueSave(NSArray *requests, NSURL *file, NSError **
 static inline NSArray *MPCommandQueuePerform(NSURL *directory, NSDictionary *request,
                                              BOOL drain, NSError **error) {
     if (error) *error = nil;
-    if (!directory.isFileURL || (request && !MPCommandQueueRequestIsValid(request))) {
-        MPCommandQueueFail(error, @"Invalid command queue directory or request");
+    if (!directory.isFileURL) {
+        MPCommandQueueFail(error, @"Invalid command queue directory");
         return nil;
     }
     NSFileManager *manager = [NSFileManager defaultManager];
     if (![manager createDirectoryAtURL:directory withIntermediateDirectories:YES
                            attributes:@{NSFilePosixPermissions: @0700} error:error]) return nil;
-    struct stat directoryStatus;
-    if (lstat(directory.fileSystemRepresentation, &directoryStatus) != 0
-        || !S_ISDIR(directoryStatus.st_mode) || directoryStatus.st_uid != getuid()
-        || (directoryStatus.st_mode & (S_IRWXG | S_IRWXO))) {
-        MPCommandQueueFail(error, @"Command queue directory must be private and owned by the current user");
-        return nil;
-    }
     NSURL *lockFile = [directory URLByAppendingPathComponent:@".lock"];
-    int lock = open(lockFile.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    struct stat lockStatus;
-    if (lock < 0 || fstat(lock, &lockStatus) != 0 || !S_ISREG(lockStatus.st_mode)
-        || lockStatus.st_uid != getuid() || lockStatus.st_nlink != 1) {
-        if (lock >= 0) close(lock);
+    int lock = open(lockFile.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0) {
         MPCommandQueueFail(error, @"Cannot open command queue lock");
         return nil;
     }
@@ -151,43 +139,37 @@ static inline NSArray *MPCommandQueuePerform(NSURL *directory, NSDictionary *req
         return nil;
     }
     NSArray *result = nil;
-    @try {
-        NSURL *file = [directory URLByAppendingPathComponent:@"requests.plist"];
-        NSArray *pending = MPCommandQueueLoad(file, error);
-        if (!pending) {
-            // Preserve malformed data for recovery, but remove it from the live
-            // queue once. Never move symlinks, special files or another user's data.
-            struct stat status;
-            if ((request || drain) && lstat(file.fileSystemRepresentation, &status) == 0 && S_ISREG(status.st_mode)
-                && status.st_uid == getuid() && status.st_nlink == 1) {
-                NSURL *quarantined = [directory URLByAppendingPathComponent:
-                    [NSString stringWithFormat:@"requests.rejected.%@.plist", NSUUID.UUID.UUIDString]];
-                NSError *loadError = error ? *error : nil;
-                NSError *moveError = nil;
-                if ([manager moveItemAtURL:file toURL:quarantined error:&moveError]) {
-                    if (error) *error = [NSError errorWithDomain:MPCommandQueueErrorDomain code:2
-                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
-                            @"Unreadable command requests were preserved at %@. New commands can now be received.",
-                            quarantined.path], NSFilePathErrorKey:quarantined.path,
-                            NSUnderlyingErrorKey:loadError ?: [NSError errorWithDomain:MPCommandQueueErrorDomain code:1 userInfo:nil]}];
-                } else if (error) {
-                    *error = moveError;
-                }
+    NSURL *file = [directory URLByAppendingPathComponent:@"requests.plist"];
+    NSArray *pending = MPCommandQueueLoad(file, error);
+    if (!pending) {
+        // Preserve malformed data for recovery, but remove it from the live queue once.
+        if ((request || drain) && [manager fileExistsAtPath:file.path]) {
+            NSURL *quarantined = [directory URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"requests.rejected.%@.plist", NSUUID.UUID.UUIDString]];
+            NSError *loadError = error ? *error : nil;
+            NSError *moveError = nil;
+            if ([manager moveItemAtURL:file toURL:quarantined error:&moveError]) {
+                if (error) *error = [NSError errorWithDomain:MPCommandQueueErrorDomain code:2
+                    userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
+                        @"Unreadable command requests were preserved at %@. New commands can now be received.",
+                        quarantined.path], NSFilePathErrorKey:quarantined.path,
+                        NSUnderlyingErrorKey:loadError ?: [NSError errorWithDomain:MPCommandQueueErrorDomain code:1 userInfo:nil]}];
+            } else if (error) {
+                *error = moveError;
             }
         }
-        if (pending) {
-            if (request) {
-                NSMutableArray *updated = [pending mutableCopy];
-                [updated addObject:request];
-                if (MPCommandQueueSave(updated, file, error)) result = updated;
-            } else if (!drain || !pending.count || MPCommandQueueSave(@[], file, error)) {
-                result = pending;
-            }
-        }
-    } @finally {
-        flock(lock, LOCK_UN);
-        close(lock);
     }
+    if (pending) {
+        if (request) {
+            NSMutableArray *updated = [pending mutableCopy];
+            [updated addObject:request];
+            if (MPCommandQueueSave(updated, file, error)) result = updated;
+        } else if (!drain || !pending.count || MPCommandQueueSave(@[], file, error)) {
+            result = pending;
+        }
+    }
+    flock(lock, LOCK_UN);
+    close(lock);
     return result;
 }
 

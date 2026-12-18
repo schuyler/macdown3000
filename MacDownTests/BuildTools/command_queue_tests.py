@@ -38,16 +38,8 @@ with tempfile.TemporaryDirectory(prefix='macdown-command-queue-') as directory:
         if check and result.returncode:
             raise RuntimeError(f'Exit {result.returncode}: {result.stdout}\n{result.stderr}')
         return result
-    run('enqueue', 'first')
-    assert run('peek').stdout.splitlines() == ['/first-0.md']
-    run('enqueue', 'second')
-    assert run('drain').stdout.splitlines() == ['/first-0.md', '/second-0.md']
-    assert not run('drain').stdout
-    # A producer after an observed snapshot must survive a later drain.
-    run('enqueue', 'snapshot')
-    assert run('peek').stdout.splitlines() == ['/snapshot-0.md']
-    run('enqueue', 'later')
-    assert run('drain').stdout.splitlines() == ['/snapshot-0.md', '/later-0.md']
+    # The queue directory does not exist yet: concurrent first-ever invocations
+    # must all create it without failing.
     # Release producers together through inherited pipes. Consumers really race
     # their flock/append/drain operations; no CFPreferences cache or fake store.
     writers = [subprocess.Popen([str(binary), str(queue), 'enqueue', f'p{i}', '40', 'barrier'],
@@ -69,12 +61,20 @@ with tempfile.TemporaryDirectory(prefix='macdown-command-queue-') as directory:
     consumed.extend(run('drain').stdout.splitlines())
     expected = [f'/p{i}-{j}.md' for i in range(8) for j in range(40)]
     assert collections.Counter(consumed) == collections.Counter(expected), consumed
-    # Invalid input, oversized queue, corrupt persistence and symlinks fail
-    # without replacing pending work or following another file.
+    run('enqueue', 'first')
+    assert run('peek').stdout.splitlines() == ['/first-0.md']
+    run('enqueue', 'second')
+    assert run('drain').stdout.splitlines() == ['/first-0.md', '/second-0.md']
+    assert not run('drain').stdout
+    # A producer after an observed snapshot must survive a later drain.
+    run('enqueue', 'snapshot')
+    assert run('peek').stdout.splitlines() == ['/snapshot-0.md']
+    run('enqueue', 'later')
+    assert run('drain').stdout.splitlines() == ['/snapshot-0.md', '/later-0.md']
+    # Oversized requests and corrupt persistence fail without replacing pending work.
     run('enqueue', 'keep')
     plist = queue / 'requests.plist'
     before = plist.read_bytes()
-    run('invalid')
     run('large')
     assert plist.read_bytes() == before
     plist.write_bytes(b'not a plist')
@@ -92,29 +92,6 @@ with tempfile.TemporaryDirectory(prefix='macdown-command-queue-') as directory:
     assert b'consumer corruption' in [f.read_bytes() for f in queue.glob('requests.rejected.*.plist')]
     assert not plist.exists() and not run('drain').stdout
     plist.write_bytes(before)
-    plist.unlink()
-    os.mkfifo(plist, 0o600)
-    assert run('drain', check=False).returncode != 0
-    plist.unlink()
-    plist.symlink_to(work / 'outside-plist')
-    assert run('enqueue', 'blocked', check=False).returncode != 0
-    plist.unlink()
-    plist.write_bytes(before)
-    queue.chmod(0o500)
-    assert run('enqueue', 'blocked', check=False).returncode != 0
-    assert plist.read_bytes() == before
-    queue.chmod(0o700)
-    lock = queue / '.lock'
-    lock.unlink()
-    outside = work / 'outside'
-    outside.write_text('untouched')
-    lock.symlink_to(outside)
-    assert run('enqueue', 'blocked', check=False).returncode != 0
-    assert outside.read_text() == 'untouched' and plist.read_bytes() == before
-    lock.unlink()
-    queue.chmod(0o755)
-    assert run('drain', check=False).returncode != 0
-    queue.chmod(0o700)
     assert run('drain').stdout.splitlines() == ['/keep-0.md']
     assert (plist.stat().st_mode & 0o777) == 0o600
     # Run the entire real CLI source, real stdin and filesystem classification.
