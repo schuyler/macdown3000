@@ -530,7 +530,7 @@ def download_dmg(url):
             raise Failure('GET %s failed: HTTP %d' % (url, response.status))
         data = response.read()
 
-    handle = tempfile.NamedTemporaryFile(delete=False)
+    handle = tempfile.NamedTemporaryFile(suffix='.dmg', delete=False)
     try:
         handle.write(data)
     finally:
@@ -692,8 +692,9 @@ def run(argv):
     # get an error, not a process that waits forever.
     if sys.stdin.isatty():
         raise Failure('the signing key must be piped in on stdin, e.g. '
-                      'op read "op://Personal/MacDown Sparkle EdDSA/password" '
-                      '| %s ...' % os.path.basename(sys.argv[0]))
+                      'op read "op://Personal/MacDown Sparkle EdDSA/notesPlain" '
+                      '| tr -d \'[:space:]\' | %s ...'
+                      % os.path.basename(sys.argv[0]))
 
     if args.release is not None:
         check_release_conflicts(args)
