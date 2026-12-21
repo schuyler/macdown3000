@@ -14,6 +14,7 @@ final class MacDownUITests: XCTestCase {
         app = XCUIApplication()
         // Disable state restoration to get consistent initial state
         app.launchArguments = ["-ApplePersistenceIgnoreState", "YES",
+                               "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
     }
@@ -41,6 +42,7 @@ final class MacDownUITests: XCTestCase {
         app.launchArguments = ["-ApplePersistenceIgnoreState", "NO",
                                "-NSQuitAlwaysKeepsWindows", "YES",
                                "-editorAutoSave", "YES",
+                               "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
         app.typeKey("n", modifierFlags: .command)
@@ -82,6 +84,7 @@ final class MacDownUITests: XCTestCase {
         app.launchArguments = ["-ApplePersistenceIgnoreState", "NO",
                                "-NSQuitAlwaysKeepsWindows", "YES",
                                "-editorAutoSave", "YES",
+                               "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
         app.typeKey("o", modifierFlags: .command)
@@ -147,5 +150,77 @@ final class MacDownUITests: XCTestCase {
 
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 5), "Preview pane web view should exist")
+    }
+
+    /// Undo while the editor pane is hidden and the preview has focus (#708).
+    func testUndoWithEditorHiddenFromPreview() throws {
+        guard let editor = waitForEditor() else {
+            XCTFail("Editor not found")
+            return
+        }
+        editor.click()
+        editor.typeText("Undo " + UUID().uuidString)
+
+        app.menuBars.menuBarItems["View"].click()
+        app.menuBars.menuItems["Hide Editor Pane"].click()
+        app.webViews.firstMatch.click()
+        app.typeKey("z", modifierFlags: .command)
+
+        app.menuBars.menuBarItems["View"].click()
+        app.menuBars.menuItems["Restore Editor Pane"].click()
+        XCTAssertEqual(editor.value as? String, "",
+                       "Undo from the preview must remove the typing while the editor is hidden")
+    }
+
+    /// Typing after discarding an external change is one undoable edit (#684).
+    func testTypingAfterDiscardingExternalChangeIsUndoableAlone() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory,
+                                               withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("ext.md")
+        try "Saved baseline\n".write(to: file, atomically: true, encoding: .utf8)
+        // Longer than the edited text, so the reload leaves the caret where
+        // the next keystroke would coalesce with a stale typing step.
+        let external = "External text that is longer\n"
+
+        app.terminate()
+        app.launchArguments = ["-ApplePersistenceIgnoreState", "YES",
+                               "-editorAutoSave", "NO",
+                               "-editorStartInPreviewMode", "NO",
+                               "-MPDisableUpdater", "YES"]
+        app.launch()
+        app.typeKey("o", modifierFlags: .command)
+        app.typeKey("g", modifierFlags: [.command, .shift])
+        app.typeText(file.path)
+        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        let window = app.windows["ext.md"]
+        let editor = window.textViews["editor-text-view"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+
+        editor.click()
+        app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: .command)
+        app.typeText("X")
+        try external.write(to: file, atomically: true, encoding: .utf8)
+
+        let discard = window.sheets.buttons["Discard"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 10))
+        discard.click()
+        let reloaded = NSPredicate(format: "value == %@", external)
+        wait(for: [expectation(for: reloaded, evaluatedWith: editor)], timeout: 10)
+
+        app.typeText("Y")
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertEqual(editor.value as? String, external,
+                       "One Undo must remove only the typing after the reload")
+
+        app.typeText("Y")
+        app.typeKey("w", modifierFlags: .command)
+        let dontSave = window.sheets.buttons["Don\u{2019}t Save"]
+        XCTAssertTrue(dontSave.waitForExistence(timeout: 5),
+                      "Typing after the reload must mark the document edited")
+        dontSave.click()
     }
 }
