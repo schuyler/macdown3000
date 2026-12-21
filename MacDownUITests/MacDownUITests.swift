@@ -55,10 +55,18 @@ final class MacDownUITests: XCTestCase {
     @discardableResult
     private func openDocument(at url: URL) -> XCUIElement {
         app.typeKey("o", modifierFlags: .command)
-        app.typeKey("g", modifierFlags: [.command, .shift])
-        app.typeText(url.path)
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        let panel = app.windows["open-panel"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 10))
+        panel.typeKey("g", modifierFlags: [.command, .shift])
+        let goTo = panel.sheets["GoToWindow"]
+        let path = goTo.textFields["PathTextField"]
+        XCTAssertTrue(path.waitForExistence(timeout: 10))
+        path.typeText(url.path + "\n")
+        XCTAssertTrue(goTo.waitForNonExistence(timeout: 10))
+        let open = panel.buttons["OKButton"]
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"),
+                               evaluatedWith: open)], timeout: 10)
+        open.click()
         let window = app.windows[url.lastPathComponent]
         XCTAssertTrue(window.waitForExistence(timeout: 10))
         return window
@@ -132,11 +140,7 @@ final class MacDownUITests: XCTestCase {
                                "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
-        app.typeKey("o", modifierFlags: .command)
-        app.typeKey("g", modifierFlags: [.command, .shift])
-        app.typeText(file.path)
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        openDocument(at: file)
         let editor = app.textViews.matching(identifier: "editor-text-view").matching(
             NSPredicate(format: "value CONTAINS %@", "Saved baseline")).firstMatch
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
@@ -236,12 +240,7 @@ final class MacDownUITests: XCTestCase {
                                "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
-        app.typeKey("o", modifierFlags: .command)
-        app.typeKey("g", modifierFlags: [.command, .shift])
-        app.typeText(file.path)
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        let window = app.windows["ext.md"]
+        let window = openDocument(at: file)
         let editor = window.textViews["editor-text-view"]
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
 
