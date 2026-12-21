@@ -13,10 +13,12 @@
 #import "MPEditorView.h"
 #import "MPPreferences.h"
 #import "NSTextView+Autocomplete.h"
+#import "HGMarkdownHighlighter.h"
 
 
 @interface MPDocument (MarkedTextTesting)
 @property (weak) IBOutlet MPEditorView *editor;
+@property (strong) HGMarkdownHighlighter *highlighter;
 @end
 
 
@@ -265,7 +267,8 @@ static NSArray<NSPasteboardItem *> *MPMarkedTextCopyItems(NSPasteboard *board)
     @try
     {
         MPLoadDocumentWindow(document);
-        MPRunLoopUntil(0.2, ^BOOL{ return NO; });   // queued setup
+        XCTAssertTrue(MPRunLoopUntil(5, ^BOOL{ return document.highlighter.isActive; }),
+                      @"queued setup ran");
         for (NSArray *composition in MPMarkedTextCompositions())
         {
             NSRange selection = [composition[1] rangeValue];
@@ -311,7 +314,8 @@ static NSArray<NSPasteboardItem *> *MPMarkedTextCopyItems(NSPasteboard *board)
     @try
     {
         MPLoadDocumentWindow(document);
-        MPRunLoopUntil(0.2, ^BOOL{ return NO; });
+        XCTAssertTrue(MPRunLoopUntil(5, ^BOOL{ return document.highlighter.isActive; }),
+                      @"queued setup ran");
         NSUndoManager *undoManager = document.editor.undoManager;
         XCTAssertNotNil(undoManager);
         [undoManager removeAllActions];
@@ -484,7 +488,8 @@ static NSArray<NSPasteboardItem *> *MPMarkedTextCopyItems(NSPasteboard *board)
     @try
     {
         NSWindow *window = MPLoadDocumentWindow(document);
-        MPRunLoopUntil(0.2, ^BOOL{ return NO; });
+        XCTAssertTrue(MPRunLoopUntil(5, ^BOOL{ return document.highlighter.isActive; }),
+                      @"queued setup ran");
         MPEditorView *editor = document.editor;
         editor.string = kMPMarkedTextTyped;
         editor.selectedRange = NSMakeRange(kMPMarkedTextTyped.length, 0);
