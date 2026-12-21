@@ -248,11 +248,11 @@ as a workaround.
 - [ ] **Commit and push.** `update-website.yml` pushes to `main` within
   minutes of a release being published, so rebase onto it first:
   ```bash
-  git add "$A"
-  git commit -m "Publish ${VERSION} appcast"
-  git fetch origin && git rebase origin/main && git push origin main
+  git add "$A" && git commit -m "Publish ${VERSION} appcast" \
+    && git fetch origin && git rebase origin/main && git push origin main
   ```
-  If the push is rejected because `main` moved again, run the last line again.
+  If the push is rejected because `main` moved again, run
+  `git fetch origin && git rebase origin/main && git push origin main` again.
   If the rebase conflicts, someone else edited the appcast: `git rebase
   --abort` and sort it out before pushing — local `main` still holds the
   unpushed commit.
@@ -261,9 +261,11 @@ as a workaround.
   failed, so check rather than assume. Nothing that depends on the item being
   live — validation pings, deleting Releases — happens until this passes:
   ```bash
-  git fetch origin && git merge-base --is-ancestor HEAD origin/main \
-    && echo "APPCAST LANDED"
+  git fetch origin && git show "origin/main:$A" \
+    | grep -q "<sparkle:shortVersionString>$VERSION<" && echo "APPCAST LANDED"
   ```
+  This checks what `origin/main` serves, not where `HEAD` is, so it also
+  catches a commit that was never made.
 
 - [ ] **Confirm the feed is live** once Pages has rebuilt:
   ```bash

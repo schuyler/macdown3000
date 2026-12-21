@@ -296,6 +296,8 @@ Where the checklist sets `VERSION`, use this RC's version (e.g.
 channel from the `-rc.N` suffix.
 
 - Run `op read` yourself; it prompts the user for Touch ID.
+- Your shell doesn't keep variables between commands: set `VERSION` and `A`
+  at the top of every checklist block you run.
 - Leave earlier RC items in the feed. Graduation removes them all.
 - This generated commit goes straight to `main` without a review subagent. Its
   gate is the checklist's checks: the dry run, the signature verification
