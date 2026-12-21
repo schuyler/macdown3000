@@ -2953,6 +2953,16 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     }
     else if (object == [NSUserDefaults standardUserDefaults])
     {
+        // Issue #760: CFPrefs can deliver this on AppKit's event thread.
+        if (!NSThread.isMainThread)
+        {
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf observeValueForKeyPath:keyPath ofObject:object
+                                          change:change context:context];
+            });
+            return;
+        }
         // Document zoom is shared by every open window and drives both panes.
         if ([keyPath isEqualToString:@"documentZoomLevel"])
         {

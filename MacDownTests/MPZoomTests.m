@@ -67,6 +67,31 @@
 
 @end
 
+#pragma mark - Defaults Thread Spy Document
+
+@interface MPDocument (DefaultsThreadTesting)
+- (void)redrawDivider;
+@end
+
+// Records whether each shared-preference handler ran on the main thread.
+@interface MPDefaultsThreadSpyDocument : MPDocument
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *ranOnMainThread;
+@end
+
+@implementation MPDefaultsThreadSpyDocument
+
+- (void)applyCurrentZoom
+{
+    [self.ranOnMainThread addObject:@(NSThread.isMainThread)];
+}
+
+- (void)redrawDivider
+{
+    [self.ranOnMainThread addObject:@(NSThread.isMainThread)];
+}
+
+@end
+
 #pragma mark - Mock Menu Item
 
 // Separate class from MPPaneToggleTests.m's MockMenuItem to avoid duplicate symbol.
@@ -469,6 +494,25 @@
     [docB unregisterSharedPreferenceObservers];
     docB = nil;
     docA = nil;
+}
+
+
+// Issue #760: CFPrefs can deliver defaults KVO on AppKit's event thread.
+- (void)testSharedPreferenceChangeDeliveredOffMainThreadIsHandledOnMain
+{
+    MPDefaultsThreadSpyDocument *doc = [[MPDefaultsThreadSpyDocument alloc] init];
+    doc.ranOnMainThread = [NSMutableArray array];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        [doc observeValueForKeyPath:@"documentZoomLevel" ofObject:defaults
+                             change:@{} context:NULL];
+        [doc observeValueForKeyPath:@"editorOnRight" ofObject:defaults
+                             change:@{} context:NULL];
+    });
+    NSPredicate *bothRan = [NSPredicate predicateWithFormat:@"ranOnMainThread.@count == 2"];
+    [self waitForExpectations:@[[self expectationForPredicate:bothRan evaluatedWithObject:doc
+                                                      handler:nil]] timeout:5];
+    XCTAssertEqualObjects(doc.ranOnMainThread, (@[@YES, @YES]));
 }
 
 
