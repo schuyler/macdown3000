@@ -7,7 +7,8 @@ graduates validated work into final releases on a fixed cadence.
 It complements two existing documents:
 
 - `plans/release-process.md` — the signing/notarization/stapling pipeline (unchanged).
-- `plans/release-checklist.md` — the manual steps to cut a final release (unchanged).
+- `plans/release-checklist.md` — the manual steps to cut a final release. Its
+  Step 4 (publish the appcast) also runs for every RC.
 
 The mechanics of *building* an RC or a release are identical to today. What's new
 here is **when** we cut, **who** validates, and **how** validated work graduates.
@@ -272,10 +273,10 @@ Every other Sunday, in order:
 6. **Open the next RC.** Switch to `main`, then run **`/release-candidate`** to
    cut `vX.Y.(Z+1)-rc.1` from the new `main` HEAD. This creates a fresh `release/X.Y.(Z+1)` branch,
    tags + builds + staples the pre-release, and posts validation comments to the
-   new batch's reporters. Then publish its appcast item by hand —
-   `plans/release-checklist.md` → "Step 4: Publish the Appcast" (`--release`
-   derives the `beta` channel from the `-rc.N` suffix, confining it to users
-   who opted into pre-releases). `/release-candidate` does not do this.
+   new batch's reporters. It also publishes the RC's appcast item
+   (`plans/release-checklist.md` → "Step 4: Publish the Appcast"), as it does
+   for every rc.N: `--release` derives the `beta` channel from the `-rc.N`
+   suffix, confining it to users who opted into pre-releases.
 
 Steps 3 and 6 are the two builds; everything else is bookkeeping the
 `/release-candidate` and `/release` skills automate.
