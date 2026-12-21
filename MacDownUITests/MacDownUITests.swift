@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 /// UI acceptance smoke tests for MacDown 3000.
@@ -383,5 +384,177 @@ final class MacDownUITests: XCTestCase {
         editor.typeKey("a", modifierFlags: .command)
         editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
         app.typeKey("w", modifierFlags: .command)
+    }
+
+    // MARK: - Command-line tool helpers
+
+    /// Requests from the tool are opened by `applicationShouldHandleReopen:`,
+    /// so the app must already be active when the tool runs; activation alone
+    /// would drain the queue even without that handler.
+    private func runCommandLineTool(_ arguments: [String],
+                                    standardInput: Any) throws -> Process {
+        app.activate()
+        wait(for: [expectation(for: NSPredicate(format: "state == %d",
+                                                XCUIApplication.State.runningForeground.rawValue),
+                               evaluatedWith: app)], timeout: 10)
+        let bundleURL = try XCTUnwrap(NSRunningApplication.runningApplications(
+            withBundleIdentifier: "app.macdown.macdown3000-debug").first?.bundleURL)
+        let process = Process()
+        process.executableURL = bundleURL
+            .appendingPathComponent("Contents/SharedSupport/bin/macdown")
+        process.arguments = arguments
+        process.standardInput = standardInput
+        addTeardownBlock { if process.isRunning { process.terminate() } }
+        try process.run()
+        return process
+    }
+
+    private func assertExitsCleanly(_ process: Process) {
+        let exited = NSPredicate { _, _ in !process.isRunning }
+        XCTAssertEqual(XCTWaiter().wait(for: [expectation(for: exited, evaluatedWith: process)],
+                                        timeout: 10), .completed,
+                       "The tool must exit within 10 s")
+        XCTAssertEqual(process.terminationStatus, 0)
+    }
+
+    /// The tool exits and opens its file although stdin is a pipe that never reaches EOF (#620).
+    func testCommandLineToolOpensFileWithOpenStdinPipe() throws {
+        let file = try makeTemporaryDirectory().appendingPathComponent("one.md")
+        try "one\n".write(to: file, atomically: true, encoding: .utf8)
+        // Stands in for a launcher's inherited pipe; the write end stays open.
+        let pipe = Pipe()
+        pipe.fileHandleForWriting.write(Data("unrelated\n".utf8))
+
+        assertExitsCleanly(try runCommandLineTool([file.path], standardInput: pipe))
+
+        let window = app.windows["one.md"]
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        closeWindows(app.windows.matching(identifier: "one.md"))
+    }
+
+    /// One invocation with several paths opens each of them (#620).
+    func testCommandLineToolOpensSeveralFiles() throws {
+        let directory = try makeTemporaryDirectory()
+        let one = directory.appendingPathComponent("one.md")
+        let two = directory.appendingPathComponent("two.md")
+        try "one\n".write(to: one, atomically: true, encoding: .utf8)
+        try "two\n".write(to: two, atomically: true, encoding: .utf8)
+
+        assertExitsCleanly(try runCommandLineTool([one.path, two.path],
+                                                  standardInput: FileHandle.nullDevice))
+
+        XCTAssertTrue(app.windows["one.md"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.windows["two.md"].waitForExistence(timeout: 10))
+        closeWindows(app.windows.matching(identifier: "one.md"))
+        closeWindows(app.windows.matching(identifier: "two.md"))
+    }
+
+    /// The tool waits for stdin that arrives after it has started (#620).
+    func testCommandLineToolOpensSlowPipedStdin() throws {
+        let pipe = Pipe()
+        // Process closes the parent's read end after run(); a duplicate keeps a
+        // reader alive so the late write below cannot raise SIGPIPE.
+        let reader = dup(pipe.fileHandleForReading.fileDescriptor)
+        addTeardownBlock { close(reader) }
+        let process = try runCommandLineTool([], standardInput: pipe)
+
+        Thread.sleep(forTimeInterval: 3)
+        let content = "Piped " + UUID().uuidString
+        pipe.fileHandleForWriting.write(Data(content.utf8))
+        pipe.fileHandleForWriting.closeFile()
+        assertExitsCleanly(process)
+
+        let editor = app.textViews.matching(identifier: "editor-text-view").matching(
+            NSPredicate(format: "value == %@", content)).firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        editor.click()
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
+        app.typeKey("w", modifierFlags: .command)
+    }
+
+    /// Typing shows in the preview while the first load is held up by a slow image (#692).
+    func testPreviewShowsTypingWhileImageLoads() throws {
+        let slowRequested = expectation(description: "slow image requested")
+        slowRequested.assertForOverFulfill = false
+        let server = try SlowImageServer { slowRequested.fulfill() }
+        addTeardownBlock { server.stop() }
+
+        let file = try makeTemporaryDirectory().appendingPathComponent("slow.md")
+        try "![slow](http://127.0.0.1:\(server.port)/slow.png)\n\n"
+            .write(to: file, atomically: true, encoding: .utf8)
+        let window = openDocument(at: file)
+        wait(for: [slowRequested], timeout: 10)
+
+        let editor = window.textViews["editor-text-view"]
+        editor.click()
+        app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: .command)
+        let marker = "Typed" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        app.typeText(marker)
+
+        let shown = app.webViews.staticTexts.matching(
+            NSPredicate(format: "value CONTAINS %@", marker)).firstMatch
+        XCTAssertTrue(shown.waitForExistence(timeout: 10),
+                      "The preview must show typing while the image is still loading")
+
+        app.typeKey("w", modifierFlags: .command)
+    }
+}
+
+/// Serves response headers for any request and then trickles the body one byte
+/// every 5 s without ever finishing, which keeps the client's load in flight
+/// past WebKit's 60 s idle timeout.
+private final class SlowImageServer {
+    private let queue = DispatchQueue(label: "SlowImageServer")
+    private let listener: NWListener
+    private var connections: [NWConnection] = []
+    private let onSlowRequest: () -> Void
+    private(set) var port: UInt16 = 0
+
+    init(onSlowRequest: @escaping () -> Void) throws {
+        self.onSlowRequest = onSlowRequest
+        let parameters = NWParameters.tcp
+        parameters.acceptLocalOnly = true
+        listener = try NWListener(using: parameters, on: .any)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [unowned self] in self.accept($0) }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 10) == .success,
+              let port = listener.port?.rawValue else {
+            throw NSError(domain: "SlowImageServer", code: 1)
+        }
+        self.port = port
+    }
+
+    private func accept(_ connection: NWConnection) {
+        connections.append(connection)
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
+            [unowned self] data, _, _, _ in
+            if let data = data, String(decoding: data, as: UTF8.self).hasPrefix("GET /slow.png") {
+                self.onSlowRequest()
+            }
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                + "Content-Length: 100000000\r\n\r\n"
+            connection.send(content: Data(headers.utf8), completion: .contentProcessed { _ in
+                self.trickle(connection)
+            })
+        }
+    }
+
+    private func trickle(_ connection: NWConnection) {
+        queue.asyncAfter(deadline: .now() + 5) { [unowned self] in
+            connection.send(content: Data([0]), completion: .contentProcessed { error in
+                if error == nil { self.trickle(connection) }
+            })
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            connections.forEach { $0.cancel() }
+            listener.cancel()
+        }
     }
 }
