@@ -3,6 +3,11 @@ name: Smoke Tests
 on:
   workflow_dispatch:
   workflow_call:
+  # The unit test workflow never runs MacDownUITests, but release.yml does.
+  pull_request:
+    paths:
+      - 'MacDownUITests/**'
+      - '.github/workflows/smoke-test.yml'
 
 jobs:
   # Keep in sync with the inline smoke test in release.yml

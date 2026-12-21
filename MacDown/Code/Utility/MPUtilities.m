@@ -179,6 +179,22 @@ NSString *MPReadFileOfPath(NSString *path)
     return s;
 }
 
+NSString *MPWriteDataToUniqueTemporaryFile(NSData *data, NSString *fileName, NSError **error)
+{
+    NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"MacDown-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager createDirectoryAtPath:directory withIntermediateDirectories:NO
+                             attributes:@{NSFilePosixPermissions: @0700} error:error])
+        return nil;
+    NSString *path = [directory stringByAppendingPathComponent:fileName];
+    if (![data writeToFile:path options:NSDataWritingWithoutOverwriting error:error]) {
+        [manager removeItemAtPath:directory error:NULL];
+        return nil;
+    }
+    return path;
+}
+
 NSDictionary *MPGetDataMap(NSString *name)
 {
     NSBundle *bundle = [NSBundle mainBundle];

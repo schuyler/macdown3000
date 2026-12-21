@@ -58,6 +58,7 @@ Use TodoWrite to track progress:
 - Write the temporary RC changelog snapshot and commit
 - Tag and push the RC (triggers build + notarization)
 - Staple and publish the RC pre-release
+- Publish the RC's appcast item to main and verify it
 - Look up reporters and post validation comments
 - Apply rc-pending labels and summarize
 ```
@@ -264,7 +265,7 @@ gh run watch {RUN_ID} --repo schuyler/macdown3000
 
 ### Step 6: Staple and Publish the Pre-release
 
-Once the build completes and Apple notarization finishes (5–15 min), staple and
+Once the build completes and Apple notarization finishes, staple and
 publish using the same workflow finals use:
 
 ```bash
@@ -278,6 +279,35 @@ Capture the published pre-release URL for the validation comments:
 ```bash
 RC_URL=$(gh release view "v${VERSION}" --repo schuyler/macdown3000 --json url --jq '.url')
 ```
+
+### Step 6.5: Publish the Appcast Item
+
+Every rc.N gets an appcast item, not just rc.1: without one, beta-channel users
+are never offered this RC. Follow `plans/release-checklist.md` → "Step 4:
+Publish the Appcast" exactly, from `main`:
+
+```bash
+git checkout main && git pull --ff-only origin main
+git fetch --tags
+```
+
+Where the checklist sets `VERSION`, use this RC's version (e.g.
+`3000.0.10-rc.2`, no `v`), not the example; `--release` derives the beta
+channel from the `-rc.N` suffix.
+
+- Run `op read` yourself; it prompts the user for Touch ID.
+- Your shell doesn't keep variables between commands: set `VERSION` and `A`
+  at the top of every checklist block you run.
+- Leave earlier RC items in the feed. Graduation removes them all.
+- This generated commit goes straight to `main` without a review subagent. Its
+  gate is the checklist's checks: the dry run, the signature verification
+  (`APPCAST CHECKS PASSED`), and the landed check (`APPCAST LANDED`).
+- If any check fails, or the commit hasn't landed, stop and tell the user. Do
+  not post validation comments: they would invite reporters to an RC the
+  in-app updater doesn't offer.
+
+Steps 7 and 8 use only `gh`, so there's no need to switch back to the release
+branch.
 
 ### Step 7: Look Up Reporters and Post Validation Comments
 
@@ -363,6 +393,7 @@ Print a summary:
 🚂 Release candidate v{VERSION} is live.
 
 - Pre-release: {RC_URL}
+- Appcast: {VERSION} item live on the beta channel
 - Release branch: {RELEASE_BRANCH}
 - Changes aboard: {N} ({M} new this cycle, {K} carried over)
 - Reporters invited to validate: {list}
@@ -373,7 +404,9 @@ Print a summary:
 ## Important Reminders
 
 1. **Work on the release branch, not `main`.** The changelog, cherry-picks, and
-   tag all go on `release/X.Y.Z`. Never commit RC changelogs to `main`.
+   tag all go on `release/X.Y.Z`. Never commit RC changelogs to `main`. The
+   one RC commit that goes to `main` is the appcast item (Step 6.5), because
+   GitHub Pages serves the feed from `main`.
 2. **Cherry-pick only app-facing commits** for rc.N (N>1). Infra, website, CI,
    and docs-only commits stay on `main`.
 3. **RCs never touch README.md.** They add only a temporary, clearly-marked
@@ -386,5 +419,7 @@ Print a summary:
 6. **No 'v' in the VERSION variable**; add it back only for the tag.
 7. **No Co-authored-by trailers.** Use "Related to #123", not "Fixes #123".
 8. **Assume GitHub works** — no defensive retry loops; surface real errors and
-   let the user decide.
+   let the user decide. The exception is the appcast push in Step 6.5, which
+   races `update-website.yml`: fetch, rebase and push again, then confirm it
+   landed.
 9. **Skip empty cycles** — don't cut an RC with nothing app-facing in it.
