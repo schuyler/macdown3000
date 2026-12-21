@@ -1,5 +1,85 @@
 # Changelog
 
+## [3000.0.9] - 2026-12-20
+
+This release adds a preference to hide horizontal rules, the `[-]` indeterminate task state, and Danish and Finnish preference-pane translations. It fixes a batch of preview, table-layout, print and export, Mermaid, split-pane, undo, document-restore and localization-layout bugs, and tightens preview navigation and several file-handling paths.
+
+### Added
+
+- Add a "Hide horizontal rules" preference in Settings > Rendering that suppresses `<hr>` output in the preview, HTML export, copy-as-HTML and Quick Look; off by default. Also fixes the Rendering pane's "Syntax highlighted" row overlapping the CSS popup (#560, #579, #631) -- thanks @macnotes for the report and the contribution! thanks @DominikDeak for the report!
+- Support the `[-]` indeterminate task list state, rendered as a dash checkbox; clicking it in the preview resolves it to `[x]` (#591) -- thanks @AlexanderWillner for the contribution!
+- Give the Insert Table toolbar button its own grid icon, distinct from Unordered List (#497, #652)
+- Add Danish (`da`) and Finnish (`fi`) translations for the five preference panes (#654, #665)
+
+### Changed
+
+- Remember editor pane visibility across new windows: View > Hide/Restore Editor Pane now updates the "Start in preview mode" preference (#407, #630) -- thanks @taotao365s for the report! thanks @leevi2010-cursor for the contribution!
+- Upgrade Mermaid to 11.17.2 so ER-diagram relationship labels are readable (#625) -- thanks @scizo for the contribution!
+- The current president of the Russian Federation stated in June 2025 that "I have said many times that I consider the Russian and Ukrainian peoples to be one people". We do not believe that the Ukrainian people would agree, but we assume that Russian-speaking users of MacDown 3000 won't mind us replacing the Russian language support with the Ukrainian version. Slava Ukraini. (#640)
+- Fill missing localized strings and translate entries that were still English across the preference panes, menus and dialogs, and align submenu titles with their parent menu items (#639, #653, #662, #638, #651, #664, #666)
+
+### Fixed
+
+- Fix fenced code blocks staying unhighlighted when the first preview render is empty: the preview now reloads fully when its head or scripts change (#594, #601) -- thanks @pudonghot for the report and the contribution!
+- Fix "Render newline literally" (and the task-list, line-number, code-information and hide-rule flags) not applying to a newly opened document until an unrelated preference changed (#21, #650) -- thanks @sgon00 for the report!
+- Fix Mermaid flowchart node labels being clipped when the preview is zoomed below 100% (#35, #657) -- thanks @besi and @rcuisnier for the report!
+- Fix a reopened never-saved document reporting no text and no unsaved changes before its editor exists, so it no longer saves empty (#586, #656) -- thanks @fpservant for the report!
+- Fix "Restore Editor Pane" never appearing, and the pane staying hidden, after a split pane was collapsed by a divider drag or a restored layout (#649, #658) -- thanks @rjoz for the report!
+- Give GitHub-theme headings a line height proportional to their size so wrapped heading lines no longer collide (#575, #634) -- thanks @richb-hanover for the report! thanks @zydon69 for the contribution!
+- Fix the GitHub-2020 preview style rendering with no paragraph spacing, invisible horizontal rules, uncoloured table and blockquote borders, and black code and blockquote text, by declaring the Primer color and spacing tokens the stylesheet references; tables in that style now size to their content (#633, #637)
+- Fix preference-pane checkbox titles clipping in French and Italian by giving each pane 3% width slack, and fix the General pane's last Behavior row overlapping the row above it (#530, #397, #579, #663, #667) -- thanks @rcuisnier for the report!
+- Fix an exception when importing malformed `.textClipping` files, and validate empty pasteboard input (#603, #606) -- thanks @zydon69 for the report and the contribution!
+- Fix Mermaid renders requested while another render is in progress being dropped, and show render errors as text; the Graphviz and Mermaid checkboxes in Settings > Rendering are no longer disabled when syntax highlighting is off (#616) -- thanks @zydon69 for the contribution!
+- Fix terminal launcher installation and removal failing on filesystem errors, existing links and invalid target paths (#614) -- thanks @zydon69 for the contribution!
+- Fix a hang in Homebrew detection when the subprocess writes more output than the pipe buffer holds (#621) -- thanks @zydon69 for the contribution!
+- Ignore Return on directories with Markdown-like names in the folder sidebar (#615) -- thanks @zydon69 for the contribution!
+- Correct several localized labels and the plural rules for the word/character counters in Czech, Ukrainian and Slovak (#636) -- thanks @zydon69 for the contribution!
+- Fix preview tables collapsing to near-zero-width columns on older macOS versions, and tables running past the edge of the preview pane without wrapping their cells. Tables now fit the pane and wrap, and a dragged column can be made narrower than its content without changing the other columns or the printed layout (#710, #682, #711, #727, #730, #722, #734) -- thanks @Anderl-LL and @RayBB for the reports!
+- Fix Undo, Redo and "Ensure newline at end of file on save" doing nothing while the editor pane is hidden (#708, #685, #709, #686) -- thanks @jbkjr for the reports and the contributions!
+- Fix Print, Export PDF, Export HTML and Copy HTML doing nothing while the preview pane is hidden or Manual Render is on. With MathJax on, they now wait until the math is typeset (#689, #690) -- thanks @jbkjr for the report and the contribution!
+
+### Security
+
+- Resolve symlinks in the final path component when checking whether a preview navigation stays within the document's folder (#610) -- thanks @zydon69 for the contribution!
+
+### Known Issues
+
+- A table with dragged column widths that re-renders while it is not laid out (for example inside a closed `<details>`) can leave its undragged columns pinned at 48px until the next preview update (#728).
+- In a hand-written HTML table whose body rows have more cells than its header row, the extra columns collapse to zero width once a column is dragged; Markdown tables are unaffected (#729).
+
+## [3000.0.8] - 2026-11-01
+
+This release adds folder workspaces, unified document zoom, and draggable table-column resizing, restores automatic update checks, and fixes a batch of preview-rendering, toolbar, export, and scroll-sync bugs.
+
+### Added
+
+- Add draggable table column resizing in the live preview: drag a column-boundary handle to resize live, double-click to reset; widths are held in memory only and reset on full preview reload or document close, with no document mutation (#451, #569) -- thanks @aseelye for the contribution!
+- Add folder workspaces: browse a folder of Markdown files in a hideable sidebar and open them as native macOS window tabs, via File > Open Folder… or `macdown .` (#493) -- thanks @fluxa (JM Fluxà) for the contribution!
+- Add unified document zoom: ⌘+ / ⌘− / ⌘0 and a toolbar preset dropdown drive one shared zoom level across every open document window, persisting across launches (#529, #518, #470, #335, #552) -- thanks @leevi2010-cursor for the contribution!
+- Restore automatic update checks and the Check for Updates… menu item, on Sparkle 2 with EdDSA-signed updates (#129, #556, #557)
+
+### Changed
+
+- Reduce "keep/discard" dialogs on external file changes: coalesce rapid write notifications, guard against re-entrant prompts, and reload silently when there are no unsaved edits, preserving caret and scroll position across reloads (#543, #550) -- thanks @Maarten-TL for the report!
+- Add paragraph and list-item scroll-sync reference points alongside headers/images, and follow the cursor on click and arrow-key moves (not just viewport scroll, and not while typing) when Sync Panes is on, reducing drift in header-sparse sections (#562, #563, #600) -- thanks @macnotes for the contribution!
+
+### Fixed
+
+- Fix heading anchor links copied from GitHub-rendered Markdown not resolving for common headings: heading IDs now strip common punctuation such as em dashes and curly quotes, lowercase Latin-1 letters, and preserve hyphen runs as GitHub does, in the preview, HTML export, and Quick Look (#503, #512) -- thanks @falcon-enoc for the report and the contribution!
+- Port four low-risk fixes from upstream MacDownApp/macdown#1379: fix a potential crash reaching the editor through a dangling outlet, correct Homebrew detection in the Terminal preferences pane (it never worked — `NSTask` cannot resolve a bare `brew` path), replace deprecated `-insertText:`, and remove stale xib outlet warnings (#526, #528) -- thanks @wltb (Roberto Bissanti) for the contribution!
+- Fix internal anchor links being lost in exported PDF by injecting PDF link annotations after export, so TOC and heading links are clickable (#504, #516) -- thanks @falcon-enoc for the report!
+- Fix Mermaid/Graphviz diagrams not rendering in the live preview when Syntax Highlighting is off (#533, #540) -- thanks @AgardnerAU for the report and the contribution!
+- Fix Mermaid/Graphviz diagrams not rendering in HTML export when "include highlighting" is off, the export-path counterpart of the preview fix above (#541, #542)
+- Add `img { max-width: 100% }` to the four bundled themes that lacked it (Clearness, Clearness Dark, Solarized Dark, Solarized Light), preventing wide images from overflowing the preview pane (#546, #547) -- thanks @versuchshaus (Stephan von Lingelsheim) for the contribution!
+- Fix bundled preview stylesheet fixes never reaching users who had already launched the app once; the user Styles directory is now an override layer with bundle fallback instead of a one-time copy (#548, #555)
+- Fix grouped toolbar buttons (Shift Left/Right, Bold, Italic, Underline, Heading 1-3, lists) visibly depressing but doing nothing — a regression in the click-dispatch selector lookup (#566, #567) -- thanks @massimo-cassandro for the report! thanks @stephane-bg for confirming!
+- Omit an empty `<thead>` from pipe tables whose header row has no content (#558, #559) -- thanks @macnotes for the contribution!
+- Stop copy/cut from advertising a file-representable pasteboard type, which caused Messages.app to paste an attached `.md` file instead of inline text (#571, #572) -- thanks @Paraphraser for the report!
+
+### Known Issues
+
+- In Settings → Rendering, the "Syntax highlighted code block" checkbox can overlap the CSS row (#579). Fixed for 3000.0.9.
+
 ## [3000.0.7] - 2026-07-13
 
 ### Added
@@ -24,85 +104,6 @@
 - Improve render-path responsiveness: single-pass word/character counting, cached body-extraction regex, and bounded renderer polling with cancellation (#388)
 - Restrict auto-created link targets to the current document's folder scope (#388)
 - Fix line enumeration in scroll sync header scanning to handle `\r\n` and bare `\r` line endings (#388)
-
-<!-- rc-temp -->
-## [3000.0.7-rc.1] - 2026-06-26
-
-This release candidate brings a large batch of preview-rendering fixes, editor and toolbar improvements, new theming options, and several reporter-driven bug fixes. Highlights include fixes for blank previews, table layout and scrolling, pane sync on large files, and a hardened, more responsive preview pipeline.
-
-### Added
-
-- Add localized selection count strings to all locale files (#452, #501) -- thanks @Telamonster for the report!
-- Wire Quick Look extension into Xcode build (#284, #477) -- thanks @caius for the report!
-- Add GitHub Dark Default editor theme (#465) -- thanks @sks3691 for the contribution!
-- Add editor invisible character toggle (#43, #462) -- thanks @yusufm for the contribution!
-- Add File menu autosave toggle (#301, #459) -- thanks @Xylopyrographer for the report! thanks @yusufm for the contribution!
-- Add insert table toolbar action (#278, #420) -- thanks @rcuisnier for the report! thanks @yusufm for the contribution!
-- Add Selection character/word count (#452, #460) -- thanks @Telamonster for the report!
-- Persist preview-only startup mode (#383) -- thanks @yusufm for the contribution!
-- Emit slug-based heading IDs for anchor link navigation (#429, #430) -- thanks @falcon-enoc for the report and the contribution!
-
-### Changed
-
-- Dynamic preferences pane sizing for localized strings (#397, #481) -- thanks @rcuisnier for the report!
-- Color HTML in default editor themes (#443, #458) -- thanks @gregwillits for the report!
-- Support uppercase task list checkboxes (#369, #410) -- thanks @gino-santerre-telus for the report! thanks @yusufm for the contribution!
-- Hide unparsable YAML front matter (#307, #413) -- thanks @yusufm for the contribution!
-- Make the toolbar fully delegate-driven so Flexible Space can be dropped (#313, #473) -- thanks @gregwillits for the report!
-- Extend wide-table horizontal scrolling to all themes (screen only) (#432, #468) -- thanks @dafi for the report!
-- Widen HTML preferences pane to fit theme controls (#397, #467) -- thanks @rcuisnier for the report!
-- Sort editor theme and rendering CSS preference menus (#404)
-- Improve render-path responsiveness (#388) -- thanks @yusufm for the contribution!
-
-### Fixed
-
-- Fix Quick Look extension entitlements stripped by release signing (#284, #494) -- thanks @caius for the report!
-- Fix toolbar buttons not dispatching when editor has focus (#278, #496) -- thanks @rcuisnier for the report!
-- Fix checkbox label clipping in localized preference panes (#397, #498) -- thanks @rcuisnier for the report!
-- Force toolbar redraw after preference pane switch (#500)
-- Bypass atomic safe-save on remote volumes to prevent spurious save conflicts and the "does not support permanent version storage" prompt on SSHFS and similar mounts (#371, #502) -- thanks @gurple for the report!
-- Harden file watching against transient paths and remote volumes (#478, #492)
-- Fix Insert Table toolbar regression: button now works regardless of which pane has focus, repeated clicks no longer nest tables (#278, #483) -- thanks @rcuisnier for the report!
-- Fix crash on empty Markdown headings from slug-based heading IDs (#479, #482) -- thanks @Telamonster for the report!
-- Skip file watchers on remote volumes (#371, #424) -- thanks @gurple for the report! thanks @yusufm for the contribution!
-- Re-highlight editor after preview checkbox toggle (#376, #480)
-- Fix blank preview for documents with execute bit set (#431, #405, #454) -- thanks @maskedspitz and @b2sc for the reports!
-- Never use the document file as the preview base URL (#405, #431, #456) -- thanks @b2sc and @maskedspitz for the reports!
-- Normalize CRLF line endings on file load (#382, #398) -- thanks @Ariaflux for the report!
-- Cache-bust style/theme CSS on preview reload (#318, #474) -- thanks @gregwillits for the report!
-- Restore natural table width and horizontal scrolling (#432, #440) -- thanks @dafi for the report! thanks @samqbush for the contribution!
-- Keep editor and preview panes in sync on large files (#436, #464) -- thanks @KingMob for the report!
-- Honor Sync Panes toggle mid-session (#441, #463) -- thanks @gregwillits for the report!
-- Clear editor highlighting on reload (#378, #415) -- thanks @yusufm for the contribution!
-- Re-initialize task list handlers after DOM replacement (#376, #400)
-- Strip grey background from printed output (#387, #403) -- thanks @richb-hanover for the report!
-- Preserve custom Prism theme filename case (#315, #416) -- thanks @gregwillits for the report! thanks @yusufm for the contribution!
-- Mirror drag-collapse ratio on pane swap (#380, #414) -- thanks @yusufm for the contribution!
-- Fix preference pane layout for localized text wrapping (#397, #461) -- thanks @rcuisnier for the report!
-- Fix Settings panel layout clipping and field overlap (#397, #399) -- thanks @rcuisnier for the report!
-- Fix EXC_BAD_ACCESS when clicking grouped toolbar buttons (#393) -- thanks @yusufm for the contribution!
-- Guard nil-group and out-of-bounds index in grouped toolbar item selection (#394, #396)
-- Fix entitlements loss during app re-signing (#302, #472) -- thanks @whispersnowleopard for the report!
-- Open only the help document on first launch (#428, #445) -- thanks @mundijr for the report! thanks @1waterrj for the contribution!
-- Fix Xcode runtime warnings (#401) -- thanks @yusufm for the contribution!
-
-### Security
-
-- Harden Quick Look preview sandbox (#385) -- thanks @yusufm for the contribution!
-- Harden preview script boundaries (#384) -- thanks @yusufm for the contribution!
-- Restrict auto-created link targets (#386) -- thanks @yusufm for the contribution!
-
-### Documentation
-
-- Fix and clarify line break example in help.md (#434) -- thanks @mjonss for the contribution!
-
-### Infrastructure
-
-- Regression coverage for uppercase task list checkboxes, preview image rendering, and navigation completion; @primer/css and sass tooling bumps in the GitHub-style generator; CI and /review tooling updates; release-train RC process; website update for 3000.0.6; remove gh CLI install machinery from canned workflows.
-
-### Known Issues
-
-- On French and other localized builds, the Compilation tab of the Preferences window has a layout regression where the code-block syntax-coloration control overlaps adjacent text. This is cosmetic and does not affect functionality. Tracked in #397 and targeted for 3000.0.8.
 
 ## [3000.0.6] - 2026-04-18
 

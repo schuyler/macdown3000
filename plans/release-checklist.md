@@ -35,7 +35,7 @@ redone — the per-release work they unlock is Step 4.
   Every shipped build carries it, so it cannot be changed without stranding
   existing installs — they reject updates signed by any other key.
 
-- [x] **The private key is backed up in 1Password**, as a Password item titled
+- [x] **The private key is backed up in 1Password**, as a Secure Note titled
   `MacDown Sparkle EdDSA` in the `Personal` vault. This has to stay true before
   any release that ships the public key above: if the private half is lost, no
   existing install can ever be updated again. Nothing in the build or the
@@ -179,15 +179,23 @@ Once you receive the notarization approval email:
 ## Step 4: Publish the Appcast
 
 Installed copies only learn about a release when an `<item>` for it appears in
-`docs/sparkle/macdown3000/stable/appcast.xml`. Run this from a clean `main`
-with `bundle exec pod install` done, after the release is published.
+`docs/sparkle/macdown3000/stable/appcast.xml`. This step runs for every
+published release: finals, and every `-rc.N` (`/release-candidate` runs it).
+Run it from an up-to-date `main` with `bundle exec pod install` done and the
+release's tag present locally (`git fetch --tags`).
 
 `--release` derives every per-release input — the DMG, both versions, the
-channel, the changelog section — from the version string and the state of the
-repo; the operator supplies only the version and the signing key.
+channel, the changelog section — from the version string and the tag; the
+operator supplies only the version and the signing key. A `-rc.N` version gets
+`<sparkle:channel>beta</sparkle:channel>`, so only users who opted into
+pre-releases are offered it. Earlier RC items stay in the feed until
+graduation removes them (`plans/rc-process.md`, release-day step 5).
 
-**The first published item should be a pre-release**, so any residual mistake
-reaches only opted-in users.
+Set the version once; every command below uses it:
+```bash
+VERSION=3000.1.0            # or e.g. 3000.1.0-rc.2
+A=docs/sparkle/macdown3000/stable/appcast.xml
+```
 
 **Prerequisite: wait for `staple-release.yml` to succeed** —
 https://github.com/schuyler/macdown3000/actions. `--release` downloads the
@@ -198,27 +206,74 @@ as a workaround.
 - [ ] **Dry-run and read the output.** It signs for real and runs the stapling
   check for real — the only thing it skips is writing the file — so a bad key,
   a missing `sign_update`, or an unstapled DMG surfaces here rather than after
-  a real publish.
+  a real publish. `op read` prompts for Touch ID.
   ```bash
-  op read "op://Personal/MacDown Sparkle EdDSA/password" \
-    | python3 Tools/update_appcast.py --release 3000.1.0 --dry-run
+  op read "op://Personal/MacDown Sparkle EdDSA/notesPlain" | tr -d '[:space:]' \
+    | python3 Tools/update_appcast.py --release "$VERSION" --dry-run
   ```
 
 - [ ] **Run the same command without `--dry-run`.**
 
-- [ ] **Commit and push.** The appcast is untracked on the first-ever publish,
-  so add it by path — `git commit -am` would silently skip it.
+- [ ] **Verify the new item before committing.** The script never checks its
+  own signature, and a wrong-key item is indistinguishable from a good one
+  until installs reject it. This checks that only the appcast changed, that it
+  gained exactly one `<item>`, and that the item's signature verifies against
+  the released DMG with the `SUPublicEDKey` shipped at the tag:
   ```bash
-  git add docs/sparkle/macdown3000/stable/appcast.xml
-  git commit -m "Publish 3000.1.0 appcast" && git push
+  (
+    set -euo pipefail
+    test "$(git diff --name-only)" = "$A"
+    test $(( $(xmllint --xpath 'count(//item)' "$A") \
+           - $(git show "HEAD:$A" | xmllint --xpath 'count(//item)' -) )) -eq 1
+    D=$(mktemp -d)
+    xmllint --xpath "string(//item[*[local-name()='shortVersionString']='$VERSION']/enclosure/@*[local-name()='edSignature'])" "$A" \
+      | base64 -d > "$D/sig.bin"
+    gh release download "v$VERSION" --repo schuyler/macdown3000 \
+      -p "MacDown-$VERSION.dmg" -D "$D"
+    git show "v$VERSION:MacDown/MacDown-Info.plist" \
+      | plutil -extract SUPublicEDKey raw -o - - \
+      | { printf '302a300506032b6570032100' | xxd -r -p; base64 -d; } \
+      | openssl pkey -pubin -inform DER -out "$D/pub.pem"
+    openssl pkeyutl -verify -pubin -inkey "$D/pub.pem" -rawin \
+      -in "$D/MacDown-$VERSION.dmg" -sigfile "$D/sig.bin"
+    echo "APPCAST CHECKS PASSED"
+  )
   ```
-  GitHub Pages serves the feed at `SUFeedURL`.
+  The prefix turns the bare 32-byte key into an Ed25519 SPKI DER. This needs
+  Homebrew's OpenSSL 3 or later: macOS's `/usr/bin/openssl` is LibreSSL, which
+  can't load Ed25519 keys (it fails rather than passing). No
+  `APPCAST CHECKS PASSED` means don't commit: `git checkout -- "$A"` and find
+  out why.
+
+- [ ] **Commit and push.** `update-website.yml` pushes to `main` within
+  minutes of a release being published, so rebase onto it first:
+  ```bash
+  git add "$A" && git commit -m "Publish ${VERSION} appcast" \
+    && git fetch origin && git rebase origin/main && git push origin main
+  ```
+  If the push is rejected because `main` moved again, run
+  `git fetch origin && git rebase origin/main && git push origin main` again.
+  If the rebase conflicts, someone else edited the appcast: `git rebase
+  --abort` and sort it out before pushing — local `main` still holds the
+  unpushed commit.
+
+- [ ] **Confirm the commit landed.** A retry loop can exit 0 with every push
+  failed, so check rather than assume. Nothing that depends on the item being
+  live — validation pings, deleting Releases — happens until this passes:
+  ```bash
+  git fetch origin && git show "origin/main:$A" \
+    | grep -q "<sparkle:shortVersionString>$VERSION<" && echo "APPCAST LANDED"
+  ```
+  This checks what `origin/main` serves, not where `HEAD` is, so it also
+  catches a commit that was never made.
 
 - [ ] **Confirm the feed is live** once Pages has rebuilt:
   ```bash
-  curl -sSf https://macdown.app/sparkle/macdown3000/stable/appcast.xml \
-    | xmllint --noout -
+  F=$(curl -sSf https://macdown.app/sparkle/macdown3000/stable/appcast.xml)
+  printf %s "$F" | xmllint --noout - \
+    && printf %s "$F" | grep -c "<sparkle:shortVersionString>$VERSION<"
   ```
+  The count is 1 once the new item is served.
 
 A version already in the feed is a hard error with no override — it means
 either a re-run of a publish that already succeeded, or a `CFBundleVersion`
