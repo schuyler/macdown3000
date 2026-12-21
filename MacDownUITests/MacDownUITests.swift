@@ -384,4 +384,107 @@ final class MacDownUITests: XCTestCase {
         editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
         app.typeKey("w", modifierFlags: .command)
     }
+
+    // MARK: - Command-line tool helpers
+
+    /// Requests from the tool are opened by `applicationShouldHandleReopen:`,
+    /// so the app must already be active when the tool runs; activation alone
+    /// would drain the queue even without that handler.
+    private func runCommandLineTool(_ arguments: [String],
+                                    standardInput: Any) throws -> Process {
+        app.activate()
+        wait(for: [expectation(for: NSPredicate(format: "state == %d",
+                                                XCUIApplication.State.runningForeground.rawValue),
+                               evaluatedWith: app)], timeout: 10)
+        let bundleURL = try XCTUnwrap(NSRunningApplication.runningApplications(
+            withBundleIdentifier: "app.macdown.macdown3000-debug").first?.bundleURL)
+        let process = Process()
+        process.executableURL = bundleURL
+            .appendingPathComponent("Contents/SharedSupport/bin/macdown")
+        process.arguments = arguments
+        process.standardInput = standardInput
+        // Teardown blocks run last-in, first-out: the tool is stopped first.
+        addTeardownBlock { self.removePendingCommandRequests() }
+        addTeardownBlock { if process.isRunning { process.terminate() } }
+        try process.run()
+        return process
+    }
+
+    /// Drops requests a failed test left in the command queue, which an
+    /// installed MacDown 3000 shares, under the lock the tool and app use.
+    private func removePendingCommandRequests() {
+        let queue = FileManager.default.urls(for: .applicationSupportDirectory,
+                                             in: .userDomainMask)[0]
+            .appendingPathComponent("app.macdown.macdown3000/CommandQueue")
+        let lock = open(queue.appendingPathComponent(".lock").path,
+                        O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { return }
+        defer { close(lock) }
+        flock(lock, LOCK_EX)
+        unlink(queue.appendingPathComponent("requests.plist").path)
+    }
+
+    private func assertExitsCleanly(_ process: Process) {
+        let exited = NSPredicate { _, _ in !process.isRunning }
+        XCTAssertEqual(XCTWaiter().wait(for: [expectation(for: exited, evaluatedWith: process)],
+                                        timeout: 10), .completed,
+                       "The tool must exit within 10 s")
+        XCTAssertEqual(process.terminationStatus, 0)
+    }
+
+    /// The tool exits and opens its file although stdin is a pipe that never reaches EOF (#620).
+    func testCommandLineToolOpensFileWithOpenStdinPipe() throws {
+        let file = try makeTemporaryDirectory().appendingPathComponent("one.md")
+        try "one\n".write(to: file, atomically: true, encoding: .utf8)
+        // Stands in for a launcher's inherited pipe; the write end stays open.
+        let pipe = Pipe()
+        pipe.fileHandleForWriting.write(Data("unrelated\n".utf8))
+
+        assertExitsCleanly(try runCommandLineTool([file.path], standardInput: pipe))
+
+        let window = app.windows["one.md"]
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        closeWindows(app.windows.matching(identifier: "one.md"))
+    }
+
+    /// One invocation with several paths opens each of them (#620).
+    func testCommandLineToolOpensSeveralFiles() throws {
+        let directory = try makeTemporaryDirectory()
+        let one = directory.appendingPathComponent("one.md")
+        let two = directory.appendingPathComponent("two.md")
+        try "one\n".write(to: one, atomically: true, encoding: .utf8)
+        try "two\n".write(to: two, atomically: true, encoding: .utf8)
+
+        assertExitsCleanly(try runCommandLineTool([one.path, two.path],
+                                                  standardInput: FileHandle.nullDevice))
+
+        XCTAssertTrue(app.windows["one.md"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.windows["two.md"].waitForExistence(timeout: 10))
+        closeWindows(app.windows.matching(identifier: "one.md"))
+        closeWindows(app.windows.matching(identifier: "two.md"))
+    }
+
+    /// The tool waits for stdin that arrives after it has started (#620).
+    func testCommandLineToolOpensSlowPipedStdin() throws {
+        let pipe = Pipe()
+        // Process closes the parent's read end after run(); a duplicate keeps a
+        // reader alive so the late write below cannot raise SIGPIPE.
+        let reader = dup(pipe.fileHandleForReading.fileDescriptor)
+        addTeardownBlock { close(reader) }
+        let process = try runCommandLineTool([], standardInput: pipe)
+
+        Thread.sleep(forTimeInterval: 3)
+        let content = "Piped " + UUID().uuidString
+        pipe.fileHandleForWriting.write(Data(content.utf8))
+        pipe.fileHandleForWriting.closeFile()
+        assertExitsCleanly(process)
+
+        let editor = app.textViews.matching(identifier: "editor-text-view").matching(
+            NSPredicate(format: "value == %@", content)).firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        editor.click()
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
+        app.typeKey("w", modifierFlags: .command)
+    }
 }
