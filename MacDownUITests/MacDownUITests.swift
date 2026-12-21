@@ -9,13 +9,15 @@ final class MacDownUITests: XCTestCase {
 
     var app: XCUIApplication!
 
+    // Disables state restoration to get consistent initial state.
+    private let defaultArguments = ["-ApplePersistenceIgnoreState", "YES",
+                                    "-editorStartInPreviewMode", "NO",
+                                    "-MPDisableUpdater", "YES"]
+
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        // Disable state restoration to get consistent initial state
-        app.launchArguments = ["-ApplePersistenceIgnoreState", "YES",
-                               "-editorStartInPreviewMode", "NO",
-                               "-MPDisableUpdater", "YES"]
+        app.launchArguments = defaultArguments
         app.launch()
     }
 
@@ -33,6 +35,57 @@ final class MacDownUITests: XCTestCase {
             return nil
         }
         return editor
+    }
+
+    private func relaunch(adding arguments: [String]) {
+        app.terminate()
+        app.launchArguments = defaultArguments + arguments
+        app.launch()
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory,
+                                               withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    @discardableResult
+    private func openDocument(at url: URL) -> XCUIElement {
+        app.typeKey("o", modifierFlags: .command)
+        let panel = app.windows["open-panel"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 10))
+        panel.typeKey("g", modifierFlags: [.command, .shift])
+        let goTo = panel.sheets["GoToWindow"]
+        let path = goTo.textFields["PathTextField"]
+        XCTAssertTrue(path.waitForExistence(timeout: 10))
+        path.typeText(url.path + "\n")
+        XCTAssertTrue(goTo.waitForNonExistence(timeout: 10))
+        let open = panel.buttons["OKButton"]
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"),
+                               evaluatedWith: open)], timeout: 10)
+        open.click()
+        let window = app.windows[url.lastPathComponent]
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        return window
+    }
+
+    /// Replaces the file with a new inode that already carries `date`, so the
+    /// file watcher never sees a newer modification date.
+    private func replaceFile(_ file: URL, with content: String, dated date: Date) throws {
+        let temporary = file.appendingPathExtension("tmp")
+        try content.write(to: temporary, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: date],
+                                              ofItemAtPath: temporary.path)
+        XCTAssertEqual(rename(temporary.path, file.path), 0)
+    }
+
+    private func closeWindows(_ windows: XCUIElementQuery) {
+        for _ in 0..<windows.count {
+            windows.element(boundBy: 0).buttons[XCUIIdentifierCloseWindow].click()
+        }
     }
 
     // MARK: - Smoke Tests
@@ -87,11 +140,7 @@ final class MacDownUITests: XCTestCase {
                                "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
-        app.typeKey("o", modifierFlags: .command)
-        app.typeKey("g", modifierFlags: [.command, .shift])
-        app.typeText(file.path)
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        openDocument(at: file)
         let editor = app.textViews.matching(identifier: "editor-text-view").matching(
             NSPredicate(format: "value CONTAINS %@", "Saved baseline")).firstMatch
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
@@ -191,12 +240,7 @@ final class MacDownUITests: XCTestCase {
                                "-editorStartInPreviewMode", "NO",
                                "-MPDisableUpdater", "YES"]
         app.launch()
-        app.typeKey("o", modifierFlags: .command)
-        app.typeKey("g", modifierFlags: [.command, .shift])
-        app.typeText(file.path)
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
-        let window = app.windows["ext.md"]
+        let window = openDocument(at: file)
         let editor = window.textViews["editor-text-view"]
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
 
@@ -222,5 +266,122 @@ final class MacDownUITests: XCTestCase {
         XCTAssertTrue(dontSave.waitForExistence(timeout: 5),
                       "Typing after the reload must mark the document edited")
         dontSave.click()
+    }
+
+    /// Discard and Keep after an external replacement whose timestamp is older (#609).
+    func testDiscardAndKeepAfterExternalReplacementWithOlderTimestamp() throws {
+        let file = try makeTemporaryDirectory().appendingPathComponent("ext.md")
+        try "Saved baseline\n".write(to: file, atomically: true, encoding: .utf8)
+        let t0 = try XCTUnwrap(FileManager.default
+            .attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+
+        // With autosave the document would not stay edited and no prompt would appear.
+        relaunch(adding: ["-editorAutoSave", "NO"])
+        let window = openDocument(at: file)
+        let editor = window.textViews["editor-text-view"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+
+        editor.click()
+        app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: .command)
+        app.typeText("X")
+        let content1 = "Restored copy one\n"
+        try replaceFile(file, with: content1, dated: t0.addingTimeInterval(-60))
+
+        let discard = window.sheets.buttons["Discard"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 10),
+                      "An older replacement must still prompt")
+        discard.click()
+        wait(for: [expectation(for: NSPredicate(format: "value == %@", content1),
+                               evaluatedWith: editor)], timeout: 10)
+
+        app.typeText("X")
+        let kept = editor.value as? String
+        try replaceFile(file, with: "Restored copy two\n", dated: t0.addingTimeInterval(-120))
+
+        let keep = window.sheets.buttons["Keep"]
+        XCTAssertTrue(keep.waitForExistence(timeout: 10))
+        keep.click()
+        XCTAssertEqual(editor.value as? String, kept)
+
+        app.typeKey("w", modifierFlags: .command)
+        let dontSave = window.sheets.buttons["Don\u{2019}t Save"]
+        XCTAssertTrue(dontSave.waitForExistence(timeout: 5),
+                      "Keep must leave the document edited")
+        dontSave.click()
+    }
+
+    /// Opening Help after a relaunch reuses the restored Help window (#609).
+    func testHelpReusesItsRestoredWindowAfterRelaunch() throws {
+        let restorationArguments = ["-ApplePersistenceIgnoreState", "NO",
+                                    "-NSQuitAlwaysKeepsWindows", "YES",
+                                    "-editorStartInPreviewMode", "NO",
+                                    "-MPDisableUpdater", "YES"]
+        let helpWindows = app.windows.matching(NSPredicate(format: "title == 'help.md'"))
+        func openHelp() {
+            app.menuBars.menuBarItems["Help"].click()
+            app.menuBars.menuItems["MacDown 3000 Help"].click()
+        }
+
+        app.terminate()
+        app.launchArguments = restorationArguments
+        app.launch()
+        openHelp()
+        XCTAssertTrue(helpWindows.firstMatch.waitForExistence(timeout: 10))
+        app.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
+        app.launch()
+
+        XCTAssertTrue(helpWindows.firstMatch.waitForExistence(timeout: 15))
+        let n = helpWindows.count
+        openHelp()
+        let another = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in helpWindows.count > n }, object: nil)
+        XCTAssertEqual(XCTWaiter().wait(for: [another], timeout: 5), .timedOut,
+                       "Help must reuse the restored window, not open a second")
+
+        closeWindows(helpWindows)
+    }
+
+    /// Shift Right over an empty line selects all the shifted text (#612).
+    func testShiftRightOverEmptyLineSelectsShiftedText() throws {
+        // Pins the padding to four spaces.
+        relaunch(adding: ["-editorConvertTabs", "YES"])
+        let editor = try XCTUnwrap(waitForEditor())
+        editor.click()
+        editor.typeText("a\n\nb")
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey("]", modifierFlags: .command)
+        XCTAssertEqual(editor.value as? String, "    a\n    \n    b")
+
+        // Typing replaces the selection, which makes it observable.
+        editor.typeText("Z")
+        XCTAssertEqual(editor.value as? String, "    Z",
+                       "The selection must cover all the shifted text")
+
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
+        app.typeKey("w", modifierFlags: .command)
+    }
+
+    /// Shift Left clears a whitespace-only line and keeps the selection (#612).
+    func testShiftLeftClearsWhitespaceOnlyLineAndKeepsSelection() throws {
+        relaunch(adding: ["-editorConvertTabs", "YES"])
+        let editor = try XCTUnwrap(waitForEditor())
+        editor.click()
+        editor.typeText("a\n\nb")
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey("]", modifierFlags: .command)
+
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey("[", modifierFlags: .command)
+        XCTAssertEqual(editor.value as? String, "a\n\nb")
+
+        editor.typeText("Z")
+        XCTAssertEqual(editor.value as? String, "Z",
+                       "The selection must cover all the unshifted text")
+
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
+        app.typeKey("w", modifierFlags: .command)
     }
 }
