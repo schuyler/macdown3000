@@ -350,7 +350,7 @@ Normally I require you to put two spaces and a newline (a.k.a. return) at the en
 This is where I keep preferences related to application behavior.
 ![General preferences pane](Images/preferences-general.png)
 
-The General Preferences Pane allows you to tell me how you want me to behave. For example, do you want me to make sure there is a document open when I launch? You can also tell me if I should constantly update the preview window as you type, or wait for you to hit `command-R` instead. Maybe you prefer your editor window on the right? Or to see the word-count as you type. This is also the place to tell me if you are interested in pre-releases of me, or just want to stick to better-tested official releases.  
+The General Preferences Pane allows you to tell me how you want me to behave. For example, do you want me to make sure there is a document open when I launch? You can also tell me if I should constantly update the preview window as you type, or wait for you to hit `command-R` instead. Maybe you prefer your editor window on the right? Or to see the word-count as you type. I remember one count mode (words, characters, or characters without spaces) for when text is selected and another for when nothing is selected. This is also the place to tell me if you are interested in pre-releases of me, or just want to stick to better-tested official releases.  
 
 ## <a name="editor-pane"></a>The Editor Preference Pane
 

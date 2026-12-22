@@ -420,6 +420,9 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
 @property (nonatomic) BOOL lastKnownSyncScrolling;
 @property (nonatomic) NSTimeInterval lastWordCountUpdate;  // Issue #294: Throttle timestamp
 @property (nonatomic) BOOL showingSelectionCount;  // Issue #452: Widget showing selection counts
+// The count mode the popup shows: the selection's while text is selected,
+// else the document's. The popup's selectedIndex binding targets it.
+@property (nonatomic) NSInteger wordCountType;
 
 // Issue #290: File watching for auto-reload
 @property (strong) MPFileWatcher *fileWatcher;
@@ -1008,7 +1011,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     [wordCountWidget.menu addItem:self.wordsMenuItem];
     [wordCountWidget.menu addItem:self.charMenuItem];
     [wordCountWidget.menu addItem:self.charNoSpacesMenuItem];
-    [wordCountWidget selectItemAtIndex:self.preferences.editorWordCountType];
+    [wordCountWidget selectItemAtIndex:self.wordCountType];
     wordCountWidget.alphaValue = 0.9;
     wordCountWidget.hidden = !self.preferences.editorShowWordCount;
     wordCountWidget.enabled = NO;
@@ -2776,6 +2779,28 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     [self applyCharactersTitle:count.characters selected:YES];
     [self applyCharactersNoSpacesTitle:count.characterWithoutSpaces
                               selected:YES];
+}
+
++ (NSSet<NSString *> *)keyPathsForValuesAffectingWordCountType
+{
+    return [NSSet setWithObjects:@"showingSelectionCount",
+            @"preferences.editorWordCountType",
+            @"preferences.editorSelectionWordCountType", nil];
+}
+
+- (NSInteger)wordCountType
+{
+    return self.showingSelectionCount
+        ? self.preferences.editorSelectionWordCountType
+        : self.preferences.editorWordCountType;
+}
+
+- (void)setWordCountType:(NSInteger)type
+{
+    if (self.showingSelectionCount)
+        self.preferences.editorSelectionWordCountType = type;
+    else
+        self.preferences.editorWordCountType = type;
 }
 
 // Issue #452: Restore the document-wide totals to the count widget titles.

@@ -11,6 +11,8 @@
 
 #import <XCTest/XCTest.h>
 #import "MPDocument.h"
+#import "MPDocumentWindowTestSupport.h"
+#import "MPEditorView.h"
 #import "MPPreferences.h"
 #import "DOMNode+Text.h"
 
@@ -22,6 +24,8 @@
 @property (nonatomic) NSUInteger totalCharacters;
 @property (nonatomic) NSUInteger totalCharactersNoSpaces;
 @property (nonatomic) BOOL showingSelectionCount;
+@property (weak) MPEditorView *editor;
+@property (weak) NSPopUpButton *wordCountWidget;
 - (void)editorSelectionDidChange:(NSNotification *)notification;
 - (void)refreshDocumentWordCountTitles;
 @end
@@ -209,6 +213,107 @@
     @finally {
         prefs.editorShowWordCount = original;
     }
+}
+
+#pragma mark - Per-State Count Modes
+
+static NSString * const MPSelectionModeKey = @"editorSelectionWordCountType";
+
+// Runs `body` with a loaded document window (editor visible, word count on,
+// both count modes 0, sync scrolling off) and restores every preference it
+// touched.
+- (void)withLoadedDocument:(void (^)(MPDocument *document,
+                                     NSPopUpButton *popup))body
+{
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    NSUserDefaults *defaults = preferences.userDefaults;
+    NSArray *keys = @[@"editorShowWordCount", @"editorWordCountType",
+                      MPSelectionModeKey, @"editorStartInPreviewMode",
+                      @"editorOnRight"];
+    NSMutableDictionary *saved = [NSMutableDictionary dictionary];
+    for (NSString *key in keys)
+        saved[key] = [defaults objectForKey:key] ?: [NSNull null];
+    @try
+    {
+        preferences.editorShowWordCount = YES;
+        preferences.editorStartInPreviewMode = NO;
+        preferences.editorOnRight = NO;
+        preferences.editorWordCountType = 0;
+        [defaults setInteger:0 forKey:MPSelectionModeKey];
+
+        XCTSkipUnless(MPLoadDocumentWindow(self.document),
+                      @"no document window can be loaded here");
+        __block BOOL ready = NO;
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{ ready = YES; }];
+        MPRunLoopUntil(10.0, ^BOOL{ return ready; });
+        self.document.editor.string = @"alpha beta gamma delta";
+        NSPopUpButton *popup = self.document.wordCountWidget;
+        popup.enabled = YES;
+        body(self.document, popup);
+    }
+    @finally
+    {
+        [saved enumerateKeysAndObjectsUsingBlock:
+            ^(NSString *key, id value, BOOL *stop) {
+                if (value == [NSNull null])
+                    [defaults removeObjectForKey:key];
+                else
+                    [defaults setObject:value forKey:key];
+            }];
+    }
+}
+
+/**
+ * Choosing a mode while text is selected sets the selection mode; choosing
+ * with nothing selected sets the document mode.
+ */
+- (void)testChoosingModeSetsPreferenceForCurrentState
+{
+    [self withLoadedDocument:^(MPDocument *document, NSPopUpButton *popup) {
+        NSUserDefaults *defaults = [MPPreferences sharedInstance].userDefaults;
+        MPEditorView *editor = document.editor;
+
+        [editor setSelectedRange:NSMakeRange(0, 5)];
+        XCTAssertTrue(document.showingSelectionCount,
+                      @"Precondition: the selection shows its own counts");
+        [popup.menu performActionForItemAtIndex:1];
+        XCTAssertEqual([defaults integerForKey:MPSelectionModeKey], 1,
+                       @"Choosing with a selection sets the selection mode");
+        XCTAssertEqual([MPPreferences sharedInstance].editorWordCountType, 0,
+                       @"Choosing with a selection leaves the document mode");
+
+        [editor setSelectedRange:NSMakeRange(0, 0)];
+        XCTAssertFalse(document.showingSelectionCount,
+                       @"Precondition: no selection shows the totals");
+        [popup.menu performActionForItemAtIndex:2];
+        XCTAssertEqual([MPPreferences sharedInstance].editorWordCountType, 2,
+                       @"Choosing with no selection sets the document mode");
+        XCTAssertEqual([defaults integerForKey:MPSelectionModeKey], 1,
+                       @"Choosing with no selection leaves the selection mode");
+    }];
+}
+
+/**
+ * Selecting text switches the popup to the selection mode; clearing the
+ * selection switches it back to the document mode.
+ */
+- (void)testSelectionSwitchesPopupBetweenModes
+{
+    [self withLoadedDocument:^(MPDocument *document, NSPopUpButton *popup) {
+        NSUserDefaults *defaults = [MPPreferences sharedInstance].userDefaults;
+        [defaults setInteger:2 forKey:MPSelectionModeKey];
+        MPEditorView *editor = document.editor;
+
+        [editor setSelectedRange:NSMakeRange(0, 5)];
+        XCTAssertTrue(document.showingSelectionCount,
+                      @"Precondition: the selection shows its own counts");
+        XCTAssertEqual(popup.indexOfSelectedItem, 2,
+                       @"A selection shows the selection mode");
+
+        [editor setSelectedRange:NSMakeRange(0, 0)];
+        XCTAssertEqual(popup.indexOfSelectedItem, 0,
+                       @"No selection shows the document mode");
+    }];
 }
 
 @end

@@ -1516,4 +1516,37 @@
     }
 }
 
+- (void)testSelectionCountModeSeedsFromDocumentMode
+{
+    NSString *key = @"editorSelectionWordCountType";
+    NSString *seededDomain = [@"selection.seed." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *chosenDomain = [@"selection.chosen." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSUserDefaults *seeded = [[NSUserDefaults alloc] initWithSuiteName:seededDomain];
+    NSUserDefaults *chosen = [[NSUserDefaults alloc] initWithSuiteName:chosenDomain];
+    NSDictionary *seededRegistration = [seeded volatileDomainForName:NSRegistrationDomain];
+    NSDictionary *chosenRegistration = [chosen volatileDomainForName:NSRegistrationDomain];
+    @try {
+        [seeded setBool:YES forKey:@"MPDidMigrateFromLegacyBundleIdentifier"];
+        [seeded setInteger:2 forKey:@"editorWordCountType"];
+        [chosen setBool:YES forKey:@"MPDidMigrateFromLegacyBundleIdentifier"];
+        [chosen setInteger:2 forKey:@"editorWordCountType"];
+        [chosen setInteger:1 forKey:key];
+
+        (void)[[MPPreferences alloc] initWithDefaults:seeded domain:seededDomain
+                                         legacyReader:^NSDictionary *{ return @{}; }];
+        (void)[[MPPreferences alloc] initWithDefaults:chosen domain:chosenDomain
+                                         legacyReader:^NSDictionary *{ return @{}; }];
+
+        XCTAssertEqualObjects([seeded objectForKey:key], @2,
+                              @"An unset selection mode starts equal to the document mode");
+        XCTAssertEqualObjects([chosen objectForKey:key], @1,
+                              @"A chosen selection mode survives the next launch");
+    } @finally {
+        [seeded removePersistentDomainForName:seededDomain];
+        [chosen removePersistentDomainForName:chosenDomain];
+        [seeded setVolatileDomain:seededRegistration forName:NSRegistrationDomain];
+        [chosen setVolatileDomain:chosenRegistration forName:NSRegistrationDomain];
+    }
+}
+
 @end

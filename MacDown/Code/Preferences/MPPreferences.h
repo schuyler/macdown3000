@@ -52,6 +52,7 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 @property (assign) BOOL editorStartInPreviewMode;
 @property (assign) BOOL editorShowWordCount;
 @property (assign) NSInteger editorWordCountType;
+@property (assign) NSInteger editorSelectionWordCountType;
 @property (assign) BOOL editorAutoSave;
 @property (assign) BOOL editorScrollsPastEnd;
 @property (assign) BOOL editorEnsuresNewlineAtEndOfFile;

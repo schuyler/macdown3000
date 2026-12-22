@@ -414,7 +414,7 @@
                                             </menu>
                                         </popUpButtonCell>
                                         <connections>
-                                            <binding destination="-2" name="selectedIndex" keyPath="self.preferences.editorWordCountType" id="DIO-2B-7rB"/>
+                                            <binding destination="-2" name="selectedIndex" keyPath="self.wordCountType" id="DIO-2B-7rB"/>
                                         </connections>
                                     </popUpButton>
                                 </subviews>
