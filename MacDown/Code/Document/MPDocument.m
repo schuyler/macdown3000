@@ -2104,6 +2104,11 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
 - (void)webView:(WebView *)sender didCommitLoadForFrame:(WebFrame *)frame
 {
+    // A subframe commit would disable flushing and replace the listener with
+    // nothing left to undo either.
+    if (frame != sender.mainFrame)
+        return;
+
     NSWindow *window = sender.window;
 
     @synchronized(window) {
@@ -2490,6 +2495,13 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
                 NSString *bodyContent = [html substringWithRange:[result rangeAtIndex:1]];
 
                 CGFloat scrollBefore = NSMinY(self.preview.enclosingScrollView.contentView.bounds);
+                // Flushing is disabled only between a full load's commit and
+                // its completion handler, which runs at MathJax's "End". That
+                // handler restores lastPreviewScrollTop before this render's
+                // queued scrollTo runs, so scroll to the same position.
+                if (self.preferences.htmlMathJax
+                        && self.preview.window.isFlushWindowDisabled)
+                    scrollBefore = self.lastPreviewScrollTop;
 
                 // Only replace body content, preserving head (CSS, scripts)
                 JSContext *context = self.preview.mainFrame.javaScriptContext;
@@ -2521,7 +2533,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
                 // Issue #325 / Commit 8 (gap 9): Set up MathJax completion callback to
                 // update header locations after typesetting, which may change document height.
-                // This overwrites the "End" listener of the page's full load. That
+                // This replaces the page's listener; the replacement carries the
+                // full load's "End" handler too. That
                 // load has at least finished parsing: before the first load
                 // completes renders reload the page, and while a later full
                 // load is still parsing they wait for it.
@@ -2550,6 +2563,11 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
                         }
                         strongSelf->_scrollOwner = MPScrollOwnerNeither;
                     } forKey:@"DOMReplacementDone"];
+                    // init.js's "End" hook invokes whichever listener is current
+                    // when "End" posts. If the full load's "End" is still
+                    // pending, its completion handler must be on this one.
+                    [listener addCallback:MPGetPreviewLoadingCompletionHandler(self)
+                                   forKey:@"End"];
                     [self.preview.windowScriptObject setValue:listener
                                                       forKey:@"MathJaxListener"];
                 }
