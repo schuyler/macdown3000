@@ -136,6 +136,7 @@
         @"comment",
         @"highlight",
         @"strikethrough",
+        @"code-block",
         @"layout"
     ];
 
@@ -148,10 +149,10 @@
 - (void)testAllowedIdentifiersTotalCount
 {
     NSArray *allowed = [self.controller toolbarAllowedItemIdentifiers:nil];
-    // 15 custom + 3 system (flexible space, space, separator)
-    XCTAssertEqual(allowed.count, 18,
-                   @"Allowed identifiers should have 17 items: "
-                   @"14 custom + flexible space + space + separator");
+    // 16 custom + 3 system (flexible space, space, separator)
+    XCTAssertEqual(allowed.count, 19,
+                   @"Allowed identifiers should have 19 items: "
+                   @"16 custom + flexible space + space + separator");
 }
 
 - (void)testAllowedIdentifiersOrderCustomItemsFirst
@@ -172,6 +173,7 @@
         @"comment",
         @"highlight",
         @"strikethrough",
+        @"code-block",
         @"layout"
     ];
 
@@ -260,6 +262,7 @@
         @"comment",
         @"highlight",
         @"strikethrough",
+        @"code-block",
         @"layout"
     ];
 
@@ -272,8 +275,8 @@
 - (void)testSelectableIdentifiersCount
 {
     NSArray *selectable = [self.controller toolbarSelectableItemIdentifiers:nil];
-    XCTAssertEqual(selectable.count, 15,
-                   @"Selectable identifiers should have exactly 15 items (custom only, no system items)");
+    XCTAssertEqual(selectable.count, 16,
+                   @"Selectable identifiers should have exactly 16 items (custom only, no system items)");
 }
 
 - (void)testSelectableIdentifiersAcceptsNilToolbar
@@ -284,6 +287,25 @@
 
 
 #pragma mark - toolbarDefaultItemIdentifiers: Tests
+
+- (void)testCodeBlockItemIsCustomizableButNotDefault
+{
+    XCTAssertTrue([[self.controller toolbarAllowedItemIdentifiers:nil]
+                      containsObject:@"code-block"],
+                  @"code-block must be offered in Customize Toolbar");
+    XCTAssertFalse([[self.controller toolbarDefaultItemIdentifiers:nil]
+                       containsObject:@"code-block"],
+                   @"code-block must not be in the default toolbar");
+
+    MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+    self.controller.document = (MPDocument *)recorder;
+    NSButton *fakeButton = [[NSButton alloc] init];
+    fakeButton.identifier = @"code-block";
+    [self.controller standaloneToolbarItemClicked:fakeButton];
+    XCTAssertTrue([recorder.invokedSelectors containsObject:@"insertCodeBlock:"],
+                  @"code-block should dispatch insertCodeBlock:. Got: %@",
+                  recorder.invokedSelectors);
+}
 
 - (void)testDefaultIdentifiersExcludeCommentHighlightStrikethrough
 {
@@ -417,6 +439,7 @@
         @"comment",
         @"highlight",
         @"strikethrough",
+        @"code-block",
         @"layout"
     ];
 
@@ -446,6 +469,7 @@
         @"comment",
         @"highlight",
         @"strikethrough",
+        @"code-block",
         @"layout"
     ];
 
@@ -682,7 +706,8 @@
         @"copy-html",
         @"comment",
         @"highlight",
-        @"strikethrough"
+        @"strikethrough",
+        @"code-block"
     ];
 
     for (NSString *identifier in standaloneIdentifiers) {
@@ -872,7 +897,8 @@
     // dispatch correctly regardless of which pane has focus.
     NSArray *standaloneIdentifiers = @[
         @"blockquote", @"code", @"link", @"image", @"table",
-        @"copy-html", @"comment", @"highlight", @"strikethrough"
+        @"copy-html", @"comment", @"highlight", @"strikethrough",
+        @"code-block"
     ];
 
     for (NSString *identifier in standaloneIdentifiers) {
@@ -893,7 +919,8 @@
     // document action directly.
     NSArray *standaloneIdentifiers = @[
         @"blockquote", @"code", @"link", @"image", @"table",
-        @"copy-html", @"comment", @"highlight", @"strikethrough"
+        @"copy-html", @"comment", @"highlight", @"strikethrough",
+        @"code-block"
     ];
 
     SEL expectedAction = @selector(standaloneToolbarItemClicked:);
@@ -914,7 +941,8 @@
     // can look up the intended action.
     NSArray *standaloneIdentifiers = @[
         @"blockquote", @"code", @"link", @"image", @"table",
-        @"copy-html", @"comment", @"highlight", @"strikethrough"
+        @"copy-html", @"comment", @"highlight", @"strikethrough",
+        @"code-block"
     ];
 
     for (NSString *identifier in standaloneIdentifiers) {
@@ -942,6 +970,7 @@
         @"comment":        @"toggleComment:",
         @"highlight":      @"toggleHighlight:",
         @"strikethrough":  @"toggleStrikethrough:",
+        @"code-block":     @"insertCodeBlock:",
     };
 
     for (NSString *identifier in expectedMappings) {

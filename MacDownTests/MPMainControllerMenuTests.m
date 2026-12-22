@@ -69,6 +69,26 @@ static NSArray<NSDocument *> *MPDetachOpenHelpDocuments(void)
     XCTAssertNotNil([NSApp mainMenu], @"tests must run against the loaded nib");
 }
 
+- (void)testFormatMenuHasInsertTable
+{
+    NSMenu *formatMenu = [self submenuContainingAction:NSSelectorFromString(@"toggleStrong:")];
+    XCTAssertNotNil(formatMenu);
+    NSMenuItem *item = [self itemInMenu:formatMenu
+                             withAction:NSSelectorFromString(@"insertTable:")];
+    XCTAssertNotNil(item, @"Format menu should have an Insert Table item");
+    XCTAssertNil(item.target, @"Insert Table should target the responder chain");
+}
+
+- (void)testFormatMenuHasInsertCodeBlock
+{
+    NSMenu *formatMenu = [self submenuContainingAction:NSSelectorFromString(@"toggleStrong:")];
+    XCTAssertNotNil(formatMenu);
+    NSMenuItem *item = [self itemInMenu:formatMenu
+                             withAction:NSSelectorFromString(@"insertCodeBlock:")];
+    XCTAssertNotNil(item, @"Format menu should have an Insert Code Block item");
+    XCTAssertNil(item.target, @"Insert Code Block should target the responder chain");
+}
+
 - (void)testFileMenuHasOpenFolderRightAfterOpen
 {
     NSMenu *fileMenu = [self submenuContainingAction:@selector(openDocument:)];
