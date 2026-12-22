@@ -149,11 +149,13 @@ static NSString * const kMPTableHarness =
     @"      drag(t(0), column, dx);\n"
     @"      return geometry(t(0));\n"
     @"    },\n"
-    @"    // #727: drag `column` and report another column's header width.\n"
-    @"    otherColumnAfterDrag: function (column, other, dx) {\n"
-    @"      var before = snapshot(t(0), 0, other);\n"
+    @"    // #727: drag `column` and report another column's cell in `row`\n"
+    @"    // (default: the header row).\n"
+    @"    otherColumnAfterDrag: function (column, other, dx, row) {\n"
+    @"      row = row || 0;\n"
+    @"      var before = snapshot(t(0), row, other);\n"
     @"      drag(t(0), column, dx);\n"
-    @"      return { before: before, after: snapshot(t(0), 0, other) };\n"
+    @"      return { before: before, after: snapshot(t(0), row, other) };\n"
     @"    },\n"
     @"    // #730: drag a column of t(0) and lay it out beside its undragged\n"
     @"    // twin t(1).\n"
@@ -554,6 +556,25 @@ static NSString *MPPreviewStateDescription(NSDictionary *state)
     XCTAssertEqualWithAccuracy([r[@"after"][@"width"] doubleValue],
                                [r[@"before"][@"width"] doubleValue], 1.0,
                                @"Dragging Name changed the # column: %@", r);
+}
+
+
+#pragma mark - #729: columns beyond the header row stay visible
+
+- (void)testDragKeepsColumnsBeyondHeaderRowVisible
+{
+    [self loadBody:MPTableHTML(@[@"Name", @"Role"],
+        @[@[@"Alice", @"Engineer", @"Extra column text"]])];
+    NSDictionary *r = [self evaluate:@"__mdt.otherColumnAfterDrag(0, 2, 40, 1)"];
+    XCTAssertEqual([r[@"before"][@"lines"] integerValue], 1,
+                   @"The extra cell starts wrapped, so this test cannot "
+                    "fail: %@", r);
+    XCTAssertGreaterThanOrEqual([r[@"after"][@"width"] doubleValue], 48.0,
+                                @"The column beyond the header row collapsed "
+                                 "after the drag: %@", r);
+    XCTAssertEqual([r[@"after"][@"lines"] integerValue],
+                   [r[@"before"][@"lines"] integerValue],
+                   @"The extra cell's text wrapped after the drag: %@", r);
 }
 
 

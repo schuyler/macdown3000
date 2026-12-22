@@ -81,6 +81,20 @@
     return table.querySelectorAll('tr:first-child th, tr:first-child td');
   }
 
+  // The longest of the header cells and each row's cells. A hand-written
+  // table can have rows wider than its header; every grid column needs a
+  // <col>. The header list is the first candidate, so there are never
+  // fewer <col>s than resize handles.
+  function widestCells(table) {
+    var widest = headerCells(table);
+    for (var i = 0; i < table.rows.length; i++) {
+      if (table.rows[i].cells.length > widest.length) {
+        widest = table.rows[i].cells;
+      }
+    }
+    return widest;
+  }
+
   // Table width = sum of the <col> widths, so fixed layout gives every
   // column exactly its declared width.
   function syncTableWidth(table, colgroup) {
@@ -92,12 +106,12 @@
   }
 
   // Sets every column to `saved[i]` when present, otherwise to its
-  // auto-layout width as measured from the header cells, and enters the
+  // auto-layout width as measured from the widest row, and enters the
   // sized state. The caller must have reset the table to auto first.
   // A table that is not laid out measures 0 wide; those columns get
   // MIN_WIDTH rather than collapsing.
   function freezeLayout(table, colgroup, saved) {
-    var cells = headerCells(table);
+    var cells = widestCells(table);
     var widths = [];
     for (var i = 0; i < cells.length; i++) {
       widths.push(cells[i].getBoundingClientRect().width);
@@ -149,7 +163,7 @@
     var key = tableKey(table, index);
     table.setAttribute('data-macdown-table-key', key);
 
-    var colgroup = ensureColgroup(table, cells.length);
+    var colgroup = ensureColgroup(table, widestCells(table).length);
 
     for (var column = 0; column < cells.length; column++) {
       (function (cell, columnIndex) {
