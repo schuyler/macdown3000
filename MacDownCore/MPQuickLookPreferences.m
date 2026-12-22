@@ -88,6 +88,11 @@ static NSString * const kMPDefaultHighlightingThemeName = @"tomorrow";
                            defaultValue:kMPDefaultStyleName];
 }
 
+- (NSString *)styleNameForDarkAppearance:(BOOL)dark
+{
+    return [self styleName];
+}
+
 - (NSString *)highlightingThemeName
 {
     return [self stringPreferenceForKey:kMPHtmlHighlightingThemeNameKey

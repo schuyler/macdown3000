@@ -36,6 +36,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString *)styleName;
 
 /**
+ * The CSS style for the given appearance: the dark half of the light/dark
+ * pair when dark is YES and the app pairs styles with the appearance,
+ * otherwise -styleName.
+ */
+- (NSString *)styleNameForDarkAppearance:(BOOL)dark;
+
+/**
  * The name of the Prism syntax highlighting theme.
  * Defaults to "tomorrow" if not set.
  */

@@ -20,6 +20,40 @@
 #import "MPQuickLookRenderer.h"
 
 
+// Sets keys in the app's preference suite (NSNull removes one), runs block,
+// then restores every key's original value.
+static void MPWithSuiteValues(NSDictionary<NSString *, id> *values,
+                              void (^block)(void))
+{
+    CFStringRef suite = CFSTR("app.macdown.macdown3000");
+    NSMutableDictionary *originals = [NSMutableDictionary dictionary];
+    for (NSString *key in values) {
+        id original = CFBridgingRelease(CFPreferencesCopyValue(
+            (__bridge CFStringRef)key, suite,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        originals[key] = original ?: [NSNull null];
+        id value = values[key];
+        CFPreferencesSetValue((__bridge CFStringRef)key,
+            value == [NSNull null] ? NULL : (__bridge CFPropertyListRef)value,
+            suite, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    @try {
+        block();
+    }
+    @finally {
+        for (NSString *key in originals) {
+            id original = originals[key];
+            CFPreferencesSetValue((__bridge CFStringRef)key,
+                original == [NSNull null] ? NULL : (__bridge CFPropertyListRef)original,
+                suite, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        }
+    }
+}
+
+// A rule in Github2 (dark).css and not in GitHub2.css.
+static NSString * const kMPDarkStyleMarker = @"background-color: #0d1117";
+
+
 @interface MPQuickLookPreferencesTests : XCTestCase
 @end
 
@@ -234,6 +268,95 @@
     // Should return a valid integer (could be 0 or non-zero)
     XCTAssertTrue(flags >= 0,
                   @"Renderer flags should return a non-negative integer");
+}
+
+
+#pragma mark - Light/Dark Style Pair (#292)
+
+- (void)testDarkStyleWhenPairingOnAndDark
+{
+    MPWithSuiteValues(@{@"themesFollowAppearance": @YES,
+                        @"htmlStyleName": @"Nord",
+                        @"htmlDarkStyleName": @"Dracula"}, ^{
+        XCTAssertEqualObjects([[MPQuickLookPreferences sharedPreferences]
+                                  styleNameForDarkAppearance:YES], @"Dracula");
+    });
+}
+
+- (void)testLightStyleWhenPairingOnAndLight
+{
+    MPWithSuiteValues(@{@"themesFollowAppearance": @YES,
+                        @"htmlStyleName": @"Nord",
+                        @"htmlDarkStyleName": @"Dracula"}, ^{
+        XCTAssertEqualObjects([[MPQuickLookPreferences sharedPreferences]
+                                  styleNameForDarkAppearance:NO], @"Nord");
+    });
+}
+
+- (void)testLightStyleWhenPairingOff
+{
+    for (id follow in @[@NO, [NSNull null]]) {
+        MPWithSuiteValues(@{@"themesFollowAppearance": follow,
+                            @"htmlStyleName": @"Nord",
+                            @"htmlDarkStyleName": @"Dracula"}, ^{
+            XCTAssertEqualObjects([[MPQuickLookPreferences sharedPreferences]
+                                      styleNameForDarkAppearance:YES], @"Nord",
+                                  @"themesFollowAppearance = %@", follow);
+        });
+    }
+}
+
+- (void)testDarkStyleDefaultsToGithub2Dark
+{
+    MPWithSuiteValues(@{@"themesFollowAppearance": @YES,
+                        @"htmlDarkStyleName": [NSNull null]}, ^{
+        XCTAssertEqualObjects([[MPQuickLookPreferences sharedPreferences]
+                                  styleNameForDarkAppearance:YES],
+                              @"Github2 (dark)");
+    });
+}
+
+- (void)testRendererEmbedsDarkStyleInDarkAppearance
+{
+    NSAppearance *saved = NSApp.appearance;
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    MPWithSuiteValues(@{@"themesFollowAppearance": @YES,
+                        @"htmlStyleName": [NSNull null],
+                        @"htmlDarkStyleName": [NSNull null]}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init] renderMarkdown:@"# Test"];
+        XCTAssertTrue([html containsString:kMPDarkStyleMarker],
+                      @"Quick Look should embed Github2 (dark) in a dark appearance");
+    });
+    NSApp.appearance = saved;
+}
+
+- (void)testRendererFollowsSystemNotAppAppearance
+{
+    NSAppearance *saved = NSApp.appearance;
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    MPWithSuiteValues(@{@"themesFollowAppearance": @YES,
+                        @"appAppearance": @2,
+                        @"htmlStyleName": [NSNull null],
+                        @"htmlDarkStyleName": [NSNull null]}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init] renderMarkdown:@"# Test"];
+        XCTAssertFalse([html containsString:kMPDarkStyleMarker],
+                       @"Quick Look should ignore MacDown's own Dark appearance setting");
+    });
+    NSApp.appearance = saved;
+}
+
+- (void)testRendererEmbedsLightStyleInDarkAppearanceWithPairingOff
+{
+    NSAppearance *saved = NSApp.appearance;
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    MPWithSuiteValues(@{@"themesFollowAppearance": [NSNull null],
+                        @"htmlStyleName": [NSNull null],
+                        @"htmlDarkStyleName": [NSNull null]}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init] renderMarkdown:@"# Test"];
+        XCTAssertFalse([html containsString:kMPDarkStyleMarker],
+                       @"Quick Look should keep the light style with pairing off");
+    });
+    NSApp.appearance = saved;
 }
 
 
