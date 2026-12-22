@@ -122,6 +122,15 @@
     XCTAssertEqual(self.watcherSet.watchedPaths.count, 0u);
 }
 
+- (void)testSkipsUnwatchablePath
+{
+    // An unwatchable path (here an empty string, but in practice a remote
+    // volume) must be rejected before a watcher is constructed and never
+    // stored. Related to #478.
+    [self.watcherSet updateWatchedPaths:[NSSet setWithObject:@""]];
+    XCTAssertEqual(self.watcherSet.watchedPaths.count, 0u);
+}
+
 - (void)testDelegateCalledOnChange
 {
     NSString *path = [self createTestFileWithName:@"watch.png"];
@@ -156,7 +165,7 @@
     XCTAssertNoThrow([self.watcherSet stopAll]);
 }
 
-// Tests for GitHub issue #349: atomic-save recovery and initial timestamp seeding.
+// Tests for GitHub issue #349: atomic-save recovery.
 
 - (void)testDelegateCalledOnAtomicSave
 {
@@ -219,22 +228,84 @@
         @"Watcher should have fired at least twice — once on recovery, once on subsequent write");
 }
 
-- (void)testDelegateSeededOnNewWatcher
+// Beginning to watch is reported to the caller, not to the delegate.
+
+- (void)testUpdateReturnsNewlyWatchedPaths
 {
-    // Create the file BEFORE setting up any watcher.
-    NSString *path = [self createTestFileWithName:@"seed.png"];
+    NSString *path1 = [self createTestFileWithName:@"first.png"];
+    NSString *path2 = [self createTestFileWithName:@"second.png"];
+    NSString *missing =
+        [self.testDirectory stringByAppendingPathComponent:@"nope.png"];
 
-    // Expect the delegate to be called when the watcher is first installed,
-    // seeding the initial timestamp without waiting for a file change.
-    self.changeExpectation = [self expectationWithDescription:@"delegate seeded on watcher installation"];
+    NSSet *added = [self.watcherSet updateWatchedPaths:
+                    [NSSet setWithArray:@[path1, missing, @""]]];
+    XCTAssertEqualObjects(added, [NSSet setWithObject:path1],
+                          @"Only paths whose watcher started are returned");
 
+    added = [self.watcherSet updateWatchedPaths:
+             [NSSet setWithArray:@[path1, path2, missing]]];
+    XCTAssertEqualObjects(added, [NSSet setWithObject:path2],
+                          @"A path already watched is not returned again");
+
+    added = [self.watcherSet updateWatchedPaths:
+             [NSSet setWithArray:@[path1, path2]]];
+    XCTAssertEqualObjects(added, [NSSet set],
+                          @"Nothing is returned when nothing was added");
+
+    [self.watcherSet stopAll];
+    added = [self.watcherSet updateWatchedPaths:[NSSet setWithObject:path1]];
+    XCTAssertEqualObjects(added, [NSSet setWithObject:path1],
+                          @"A path watched again after stopAll is returned");
+}
+
+- (void)testInstallingWatchersDoesNotNotifyDelegate
+{
+    NSString *path1 = [self createTestFileWithName:@"quiet-1.png"];
+    NSString *path2 = [self createTestFileWithName:@"quiet-2.png"];
+    [self.watcherSet updateWatchedPaths:[NSSet setWithArray:@[path1, path2]]];
+
+    // Let any deferred notification arrive before checking.
+    [[NSRunLoop currentRunLoop]
+        runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+
+    XCTAssertEqualObjects(self.changedPaths, @[],
+                          @"Beginning to watch a file is not a change to it");
+}
+
+- (void)testPendingAtomicRecoveryDoesNotRestartAfterStopAll {
+    NSString *path = [self createTestFileWithName:@"stop-recovery.png"];
     [self.watcherSet updateWatchedPaths:[NSSet setWithObject:path]];
+    [self atomicallySaveContent:@"replacement" toPath:path];
+    XCTestExpectation *finished = [self expectationWithDescription:@"recovery delay expired"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self.watcherSet stopAll];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [finished fulfill]; });
+    [self waitForExpectationsWithTimeout:2 handler:nil];
+    XCTAssertEqual(self.watcherSet.watchedPaths.count, 0u);
+    XCTAssertEqual(self.changedPaths.count, 0u);
+}
 
-    // Notification should be synchronous or near-immediate — 1.0s is generous.
-    [self waitForExpectationsWithTimeout:1.0 handler:nil];
-
-    XCTAssertTrue([self.changedPaths containsObject:path],
-                  @"Delegate should be called immediately when a new watcher is installed");
+- (void)testAtomicRecoveryCannotReplaceWatcherAfterStopAndReadd {
+    NSString *path = [self createTestFileWithName:@"generation.png"];
+    NSSet *paths = [NSSet setWithObject:path];
+    [self.watcherSet updateWatchedPaths:paths];
+    [self atomicallySaveContent:@"new inode" toPath:path];
+    XCTestExpectation *finished = [self expectationWithDescription:@"old recovery expires"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self.watcherSet stopAll];
+        [self.watcherSet updateWatchedPaths:paths];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        XCTAssertEqualObjects(self.watcherSet.watchedPaths, paths);
+        XCTAssertEqual(self.changedPaths.count, 0u);
+        [finished fulfill];
+    });
+    [self waitForExpectations:@[finished] timeout:2.0];
 }
 
 @end

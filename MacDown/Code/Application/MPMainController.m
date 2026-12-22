@@ -8,8 +8,7 @@
 
 #import "MPMainController.h"
 #import <MASPreferences/MASPreferencesWindowController.h>
-// Temporarily disabled - will upgrade Sparkle to 2.8.1 later
-// #import <Sparkle/SUUpdater.h>
+#import <Sparkle/Sparkle.h>
 #import "MPGlobals.h"
 #import "MPUtilities.h"
 #import "NSDocumentController+Document.h"
@@ -21,6 +20,7 @@
 #import "MPHtmlPreferencesViewController.h"
 #import "MPTerminalPreferencesViewController.h"
 #import "MPDocument.h"
+#import "../../../macdown-cmd/MPCommandQueue.h"
 
 
 static NSString * const kMPTreatLastSeenStampKey = @"treatLastSeenStamp";
@@ -29,35 +29,81 @@ static NSString * const kMPFollowSystemAppearanceMenuItemTitle =
     @"Follow System Appearance";
 
 
-NS_INLINE void MPOpenBundledFile(NSString *resource, NSString *extension)
+NS_INLINE BOOL MPUpdaterDisabled(void)
 {
-    NSURL *source = [[NSBundle mainBundle] URLForResource:resource
-                                            withExtension:extension];
-    NSString *filename = source.absoluteString.lastPathComponent;
-    NSURL *target = [NSURL fileURLWithPathComponents:@[NSTemporaryDirectory(),
-                                                       filename]];
-    BOOL ok = NO;
-    NSFileManager *manager = [NSFileManager defaultManager];
-    [manager removeItemAtURL:target error:NULL];
-    ok = [manager copyItemAtURL:source toURL:target error:NULL];
+    // Unit tests run hosted inside this app, so XCTest is loaded into our
+    // process. Class lookup is robust across Xcode versions, unlike the
+    // XCTestConfigurationFilePath environment variable.
+    if (NSClassFromString(@"XCTestCase") != Nil)
+        return YES;
+    // UI tests can't be detected that way (XCTest lives in the XCUITest
+    // runner process, not in the app under test), so MacDownUITests passes
+    // "-MPDisableUpdater YES" as a launch argument, which NSUserDefaults'
+    // argument domain surfaces here. Doubles as a persistent power-user
+    // kill switch (defaults write ... MPDisableUpdater -bool YES).
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"MPDisableUpdater"];
+}
 
-    if (!ok)
-        return;
 
-    // Copy bundled Images directory alongside the file for relative image paths
-    NSURL *imagesSource = [[NSBundle mainBundle] URLForResource:@"Images"
-                                                  withExtension:nil];
+// Keep help, contributing and their relative images in a private unique
+// directory. Reopening help must not remove or overwrite another document.
+static NSURL *MPCopyBundledFile(NSString *resource, NSString *extension, NSError **error)
+{
+    NSURL *source = [[NSBundle mainBundle] URLForResource:resource withExtension:extension];
+    if (!source)
+    {
+        if (error)
+            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
+        return nil;
+    }
+    NSData *contents = [NSData dataWithContentsOfURL:source options:0 error:error];
+    if (!contents)
+        return nil;
+    NSString *path = MPWriteDataToUniqueTemporaryFile(contents, source.lastPathComponent, error);
+    if (!path)
+        return nil;
+    NSURL *target = [NSURL fileURLWithPath:path];
+    NSURL *imagesSource = [[NSBundle mainBundle] URLForResource:@"Images" withExtension:nil];
     if (imagesSource)
     {
-        NSURL *imagesTarget = [NSURL fileURLWithPathComponents:@[NSTemporaryDirectory(),
-                                                                  @"Images"]];
-        [manager removeItemAtURL:imagesTarget error:NULL];
-        [manager copyItemAtURL:imagesSource toURL:imagesTarget error:NULL];
+        NSURL *imagesTarget = [target.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Images"];
+        if (![[NSFileManager defaultManager] copyItemAtURL:imagesSource toURL:imagesTarget error:error])
+        {
+            [[NSFileManager defaultManager] removeItemAtURL:target.URLByDeletingLastPathComponent error:nil];
+            return nil;
+        }
     }
-    NSDocumentController *c = [NSDocumentController sharedDocumentController];
-    [c openDocumentWithContentsOfURL:target display:YES
-                   completionHandler:MPDocumentOpenCompletionEmpty];
+    return target;
 }
+
+// Reuse an open document's private copy, including one state-restored from an
+// earlier launch. A subsequent opening after close gets a fresh copy without
+// overwriting a user's edits.
+static NSURL *MPBundledFileURL(NSString *resource, NSString *extension)
+{
+    NSString *name = [resource stringByAppendingPathExtension:extension];
+    NSString *tempPath = NSTemporaryDirectory().stringByResolvingSymlinksInPath;
+    for (NSDocument *document in [NSDocumentController sharedDocumentController].documents)
+    {
+        NSURL *url = document.fileURL;
+        NSURL *directory = url.URLByDeletingLastPathComponent;
+        NSString *parent = directory.URLByDeletingLastPathComponent.path.stringByResolvingSymlinksInPath;
+        if ([url.lastPathComponent isEqualToString:name]
+                && [directory.lastPathComponent hasPrefix:@"MacDown-"]
+                && [parent isEqualToString:tempPath])
+            return url;
+    }
+    return MPCopyBundledFile(resource, extension, NULL);
+}
+
+NS_INLINE void MPOpenBundledFile(NSString *resource, NSString *extension)
+{
+    NSURL *target = MPBundledFileURL(resource, extension);
+    if (!target) return;
+    [[NSDocumentController sharedDocumentController] openDocumentWithContentsOfURL:target display:YES
+        completionHandler:MPDocumentOpenCompletionEmpty];
+}
+
 
 NS_INLINE void treat()
 {
@@ -86,10 +132,11 @@ NS_INLINE void treat()
     if ([[defaults objectForKey:kMPTreatLastSeenStampKey] isEqual:stamp])
         return;
 
+    NSString *path = MPWriteDataToUniqueTemporaryFile(data[key], key, NULL);
+    if (!path)
+        return;
+    NSURL *url = [NSURL fileURLWithPath:path];
     [defaults setObject:stamp forKey:kMPTreatLastSeenStampKey];
-    NSArray *components = @[NSTemporaryDirectory(), key];
-    NSURL *url = [NSURL fileURLWithPathComponents:components];
-    [data[key] writeToURL:url atomically:NO];
 
     // Make sure this is opened last and immediately visible.
     NSDocumentController *c = [NSDocumentController sharedDocumentController];
@@ -100,12 +147,27 @@ NS_INLINE void treat()
 }
 
 
-@interface MPMainController () <NSMenuItemValidation>
+@interface MPMainController () <SPUUpdaterDelegate, NSMenuItemValidation>
 @property (readonly) NSWindowController *preferencesWindowController;
+@property (readonly) NSURL *commandQueueDirectory;
+@property (readonly) NSString *commandPreferencesSuiteName;
+@property BOOL didMigrateLegacyCommands;
+@property (nonatomic, strong, readwrite) SPUStandardUpdaterController *updaterController;
 @end
 
 
 @implementation MPMainController
+
+// Used by the Help menu and tests exercising the copied document/assets.
++ (NSURL *)copyBundledFile:(NSString *)resource extension:(NSString *)extension error:(NSError **)error
+{
+    return MPCopyBundledFile(resource, extension, error);
+}
+
++ (NSURL *)bundledFileURL:(NSString *)resource extension:(NSString *)extension
+{
+    return MPBundledFileURL(resource, extension);
+}
 
 @synthesize preferencesWindowController = _preferencesWindowController;
 
@@ -116,6 +178,12 @@ NS_INLINE void treat()
             andSelector:@selector(openUrlSchemeAppleEvent:withReplyEvent:)
           forEventClass:kInternetEventClass andEventID:kAEGetURL];
     [self installAppearanceThemeMenuItem];
+
+    // Deferred start (D2/D5): never start the updater in a test process --
+    // startUpdater schedules timers, may show the update-permission consent
+    // prompt, and on misconfiguration surfaces a modal error alert.
+    if (!MPUpdaterDisabled())
+        [self.updaterController startUpdater];
 }
 
 // Open a file from a browser with url of the form :
@@ -228,6 +296,11 @@ NS_INLINE void treat()
 }
 
 
+- (IBAction)checkForUpdates:(id)sender
+{
+    [self.updaterController checkForUpdates:sender];
+}
+
 #pragma mark - NSMenuItemValidation
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem
@@ -236,7 +309,12 @@ NS_INLINE void treat()
     {
         menuItem.state = self.preferences.appearanceThemesFollowSystem ?
             NSControlStateValueOn : NSControlStateValueOff;
+        return YES;
     }
+    if (menuItem.action == @selector(checkForUpdates:))
+        return self.updaterController.updater.canCheckForUpdates;
+    // Intentional blanket YES: preserves the always-enabled behavior of this
+    // delegate's other menu actions (and of any added in the future).
     return YES;
 }
 
@@ -253,6 +331,8 @@ NS_INLINE void treat()
     [center addObserver:self selector:@selector(showFirstLaunchTips)
                    name:MPDidDetectFreshInstallationNotification
                  object:self.preferences];
+    _updaterController = [[SPUStandardUpdaterController alloc]
+        initWithStartingUpdater:NO updaterDelegate:self userDriverDelegate:nil];
     [self copyFiles];
     return self;
 }
@@ -262,7 +342,14 @@ NS_INLINE void treat()
 
 - (BOOL)applicationShouldOpenUntitledFile:(NSApplication *)sender
 {
-    if (self.preferences.filesToOpen.count || self.preferences.pipedContentFileToOpen)
+    NSArray *pending = MPCommandQueueReadPending(self.commandQueueDirectory, NULL);
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id legacyFiles = [defaults objectForKey:kMPFilesToOpenKey inSuiteNamed:self.commandPreferencesSuiteName];
+    id legacyFolders = [defaults objectForKey:kMPFoldersToOpenKey inSuiteNamed:self.commandPreferencesSuiteName];
+    if (pending.count
+        || (!self.didMigrateLegacyCommands &&
+            ([legacyFiles count] || [legacyFolders count]
+             || [defaults objectForKey:kMPPipedContentFileToOpen inSuiteNamed:self.commandPreferencesSuiteName])))
         return NO;
     return !self.preferences.supressesUntitledDocumentOnLaunch;
 }
@@ -274,22 +361,27 @@ NS_INLINE void treat()
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification
 {
-    [self openPendingPipedContent];
-    [self openPendingFiles];
+    [self openPendingCommandRequests];
     treat();
 }
 
 
-#if 0  // Temporarily disabled - will upgrade Sparkle to 2.8.1 later
-#pragma mark - SUUpdaterDelegate
-
-- (NSString *)feedURLStringForUpdater:(SUUpdater *)updater
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible
 {
-    if (self.preferences.updateIncludesPreReleases)
-        return [NSBundle mainBundle].infoDictionary[@"SUBetaFeedURL"];
-    return [NSBundle mainBundle].infoDictionary[@"SUFeedURL"];
+    // Launching an already active application need not trigger didBecomeActive.
+    return ![self openPendingCommandRequests];
 }
-#endif
+
+#pragma mark - SPUUpdaterDelegate
+
+- (NSSet<NSString *> *)allowedChannelsForUpdater:(SPUUpdater *)updater
+{
+    // Pre-release builds are published on the "beta" channel of the single
+    // appcast at SUFeedURL. Items with no channel (stable) are always allowed.
+    if (self.preferences.updateIncludesPreReleases)
+        return [NSSet setWithObject:@"beta"];
+    return [NSSet set];
+}
 
 
 #pragma mark - Private
@@ -304,31 +396,10 @@ NS_INLINE void treat()
            withIntermediateDirectories:YES attributes:nil error:NULL];
     }
 
-    NSBundle *bundle = [NSBundle mainBundle];
-    for (NSString *key in @[kMPStylesDirectoryName, kMPThemesDirectoryName])
-    {
-        NSURL *dirSource = [bundle URLForResource:key withExtension:@""];
-        NSURL *dirTarget = [NSURL fileURLWithPath:MPDataDirectory(key)];
-
-        // If the directory doesn't exist, just copy the whole thing.
-        if (![manager fileExistsAtPath:dirTarget.path])
-        {
-            [manager copyItemAtURL:dirSource toURL:dirTarget error:NULL];
-            continue;
-        }
-
-        // Check for existence of each file and copy if it's not there.
-        NSArray *contents = [manager contentsOfDirectoryAtURL:dirSource
-                                   includingPropertiesForKeys:nil options:0
-                                                        error:NULL];
-        for (NSURL *fileSource in contents)
-        {
-            NSString *name = fileSource.lastPathComponent;
-            NSURL *fileTarget = [dirTarget URLByAppendingPathComponent:name];
-            if (![manager fileExistsAtPath:fileTarget.path])
-                [manager copyItemAtURL:fileSource toURL:fileTarget error:NULL];
-        }
-    }
+    MPPruneStockFilesInDirectory(MPDataDirectory(kMPStylesDirectoryName),
+                                 MPKnownStockStyleHashesByName());
+    MPPruneStockFilesInDirectory(MPDataDirectory(kMPThemesDirectoryName),
+                                 MPKnownStockThemeHashesByName());
 }
 
 - (void)installAppearanceThemeMenuItem
@@ -353,55 +424,142 @@ NS_INLINE void treat()
     [viewMenu addItem:item];
 }
 
-- (void)openPendingFiles
+- (NSURL *)commandQueueDirectory
+{
+    return MPCommandQueueDirectoryForSuite(kMPApplicationSuiteName);
+}
+
+- (NSString *)commandPreferencesSuiteName
+{
+    return kMPApplicationSuiteName;
+}
+
+- (BOOL)migrateLegacyCommandRequests:(NSError **)error
+{
+    if (self.didMigrateLegacyCommands)
+        return YES;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *suite = self.commandPreferencesSuiteName;
+    id files = [defaults objectForKey:kMPFilesToOpenKey inSuiteNamed:suite];
+    id folders = [defaults objectForKey:kMPFoldersToOpenKey inSuiteNamed:suite];
+    id pipePath = [defaults objectForKey:kMPPipedContentFileToOpen inSuiteNamed:suite];
+    if (files || folders || pipePath) {
+        NSMutableDictionary *request = [@{@"files": files ?: @[], @"folders": folders ?: @[]} mutableCopy];
+        if (pipePath) {
+            NSError *readError = nil;
+            NSData *data = [NSData dataWithContentsOfFile:pipePath options:0 error:&readError];
+            if (!data) {
+                if (error) *error = readError;
+                if ([readError.domain isEqual:NSCocoaErrorDomain] && readError.code == NSFileReadNoSuchFileError) {
+                    // Temporary legacy input can be purged by the OS. Clear only
+                    // that stale reference; retain file/folder requests for retry.
+                    [defaults setObject:nil forKey:kMPPipedContentFileToOpen inSuiteNamed:suite];
+                    CFPreferencesSynchronize((__bridge CFStringRef)suite,
+                        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+                }
+                return NO;
+            }
+            request[@"pipedContent"] = data;
+        }
+        // Preserve old requests if conversion or persistence fails. From here
+        // on, both migrated and current invocations use the same consumer.
+        if (!MPCommandQueueEnqueue(self.commandQueueDirectory, request, error))
+            return NO;
+        for (NSString *key in @[kMPFilesToOpenKey, kMPFoldersToOpenKey, kMPPipedContentFileToOpen])
+            [defaults setObject:nil forKey:key inSuiteNamed:suite];
+        CFPreferencesSynchronize((__bridge CFStringRef)suite, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    self.didMigrateLegacyCommands = YES;
+    return YES;
+}
+
+- (BOOL)openPendingCommandRequests
+{
+    NSError *error = nil;
+    if (![self migrateLegacyCommandRequests:&error]) {
+        [NSApp presentError:error];
+        return NO;
+    }
+    NSArray *requests = MPCommandQueueDrain(self.commandQueueDirectory, &error);
+    if (!requests) {
+        [NSApp presentError:error];
+        return NO;
+    }
+    NSDocumentController *controller = [NSDocumentController sharedDocumentController];
+    BOOL openedAny = NO;
+    for (NSDictionary *request in requests) {
+        NSData *pipedContent = request[@"pipedContent"];
+        if (pipedContent) {
+            NSString *markdown = [[NSString alloc] initWithData:pipedContent encoding:NSUTF8StringEncoding];
+            if (!markdown) {
+                [NSApp presentError:[NSError errorWithDomain:NSCocoaErrorDomain
+                    code:NSFileReadInapplicableStringEncodingError
+                    userInfo:@{NSLocalizedDescriptionKey: @"Command input is not valid UTF-8 text"}]];
+            } else {
+                NSError *documentError = nil;
+                MPDocument *document = (MPDocument *)[controller openUntitledDocumentAndDisplay:YES error:&documentError];
+                if (document) {
+                    document.markdown = markdown;
+                    openedAny = YES;
+                }
+                else if (documentError) [NSApp presentError:documentError];
+            }
+        }
+        for (NSString *path in request[@"files"]) {
+            openedAny = YES; // Opening an existing file can complete asynchronously.
+            NSURL *url = [NSURL fileURLWithPath:path];
+            if ([url checkResourceIsReachableAndReturnError:NULL]) {
+                [controller openDocumentWithContentsOfURL:url display:YES
+                                       completionHandler:MPDocumentOpenCompletionEmpty];
+            } else {
+                [controller createNewEmptyDocumentForURL:url display:YES error:NULL];
+            }
+        }
+        for (NSString *path in request[@"folders"]) {
+            NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES];
+            if ([url checkResourceIsReachableAndReturnError:NULL]) {
+                [self openWorkspaceAtURL:url];
+                openedAny = YES;
+            }
+        }
+    }
+    return openedAny;
+}
+
+- (IBAction)openFolder:(id)sender
+{
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    if ([panel runModal] == NSModalResponseOK && panel.URL)
+        [self openWorkspaceAtURL:panel.URL];
+}
+
+- (void)openWorkspaceAtURL:(NSURL *)url
 {
     NSDocumentController *c = [NSDocumentController sharedDocumentController];
-
-    for (NSString *path in self.preferences.filesToOpen)
-    {
-        NSURL *url = [NSURL fileURLWithPath:path];
-        if ([url checkResourceIsReachableAndReturnError:NULL])
-        {
-            [c openDocumentWithContentsOfURL:url display:YES
-                           completionHandler:MPDocumentOpenCompletionEmpty];
-        }
-        else
-        {
-            [c createNewEmptyDocumentForURL:url display:YES error:NULL];
-        }
-    }
-
-    self.preferences.filesToOpen = nil;
-    [self.preferences synchronize];
+    NSError *error = nil;
+    MPDocument *doc =
+        (MPDocument *)[c openUntitledDocumentAndDisplay:NO error:&error];
+    if (!doc)
+        return;
+    doc.workspaceRootURL = url;          // set BEFORE the nib loads the sidebar
+    [doc makeWindowControllers];
+    [doc showWindows];
 }
 
-- (void)openPendingPipedContent {
-    NSDocumentController *c = [NSDocumentController sharedDocumentController];
-
-    if (self.preferences.pipedContentFileToOpen) {
-        NSURL *pipedContentFileToOpenURL = [NSURL fileURLWithPath:self.preferences.pipedContentFileToOpen];
-        NSError *readPipedContentError;
-        NSString *pipedContentString = [NSString stringWithContentsOfURL:pipedContentFileToOpenURL encoding:NSUTF8StringEncoding error:&readPipedContentError];
-
-        NSError *openDocumentError;
-        MPDocument *document = (MPDocument *)[c openUntitledDocumentAndDisplay:YES error:&openDocumentError];
-
-        if (document && openDocumentError == nil && readPipedContentError == nil) {
-            document.markdown = pipedContentString;
-        }
-
-        self.preferences.pipedContentFileToOpen = nil;
-        [self.preferences synchronize];
-    }
-}
 
 
 #pragma mark - Notification handler
 
 - (void)showFirstLaunchTips
 {
+    // Issue #428: Open only the help document on first launch. Together
+    // with the standard untitled document this makes two windows; also
+    // opening contribute.md made it three, which users reported as
+    // confusing. Contributing remains available in the Help menu.
     [self showHelp:nil];
-    [self showContributing:nil];
 }
 
 

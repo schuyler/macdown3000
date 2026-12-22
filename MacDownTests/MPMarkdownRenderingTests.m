@@ -10,6 +10,8 @@
 #import <hoedown/document.h>
 #import "MPRendererTestHelpers.h"
 #import "hoedown_html_patch.h"
+#import "MPPreferences.h"
+#import "MPEditorView.h"
 
 // Uncomment to regenerate golden files
 // #define REGENERATE_GOLDEN_FILES
@@ -300,6 +302,19 @@
                   @"Second checkbox should have index 1");
 }
 
+- (void)testUppercaseCheckedCheckboxHasDataIndex
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [X] Done";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertTrue([html containsString:@"<input type=\"checkbox\" checked data-checkbox-index=\"0\">"],
+                  @"Uppercase checked task-list markers should render as checked checkboxes");
+}
+
 /**
  * Test that multiple checkboxes get sequential indices.
  * Related to GitHub issue #269.
@@ -391,6 +406,167 @@
                   @"Third numbered task should have index 2");
 }
 
+/**
+ * Test that an uppercase [X] checkbox renders as a checked checkbox, matching
+ * the GFM spec. Related to GitHub issue #369.
+ */
+- (void)testUppercaseCheckboxRendersChecked
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [X] Capital X task";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertTrue([html containsString:@"task-list-item"],
+                  @"Uppercase [X] should render as a task-list item, not plain text");
+    XCTAssertTrue([html containsString:@"checked"],
+                  @"Uppercase [X] should render as a checked checkbox");
+    XCTAssertFalse([html containsString:@"[X]"],
+                   @"Uppercase [X] should not appear as literal text");
+}
+
+/**
+ * Test that [x] and [X] share a single sequential index space, so the rendered
+ * data-checkbox-index values stay aligned with the editor-side toggle logic.
+ * Related to GitHub issue #369.
+ */
+- (void)testMixedCaseCheckboxesShareIndexSpace
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [ ] Lower unchecked\n- [X] Capital checked\n- [x] Lower checked";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertTrue([html containsString:@"data-checkbox-index=\"0\""],
+                  @"First checkbox should have index 0");
+    XCTAssertTrue([html containsString:@"data-checkbox-index=\"1\""],
+                  @"Uppercase [X] checkbox should take the next sequential index 1");
+    XCTAssertTrue([html containsString:@"data-checkbox-index=\"2\""],
+                  @"Third checkbox should have index 2");
+}
+
+#pragma mark - Indeterminate Task List Tests
+
+/**
+ * Test that the [-] marker renders as a task-list item tagged for the
+ * indeterminate state, rather than as literal text.
+ * See https://github.com/orgs/community/discussions/19199.
+ */
+- (void)testIndeterminateCheckboxRendersAsTaskListItem
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [-] Partly done";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertTrue([html containsString:@"<li class=\"task-list-item\">"],
+                  @"[-] should render as a task-list item");
+    XCTAssertTrue([html containsString:@"data-checkbox-state=\"indeterminate\""],
+                  @"[-] should be tagged for the indeterminate state");
+    XCTAssertFalse([html containsString:@"[-]"],
+                   @"The [-] marker should not appear as literal text");
+}
+
+/**
+ * Test that the indeterminate state is not confused with the checked state:
+ * no `checked` attribute may be emitted, since that is what tasklist.js keys
+ * the DOM `indeterminate` property off.
+ * See https://github.com/orgs/community/discussions/19199.
+ */
+- (void)testIndeterminateCheckboxIsNotChecked
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [-] Partly done";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertEqualObjects(html,
+                          @"<ul>\n"
+                          @"<li class=\"task-list-item\"><input type=\"checkbox\""
+                          @" data-checkbox-state=\"indeterminate\" data-checkbox-index=\"0\">"
+                          @" Partly done\n</li>\n</ul>\n",
+                          @"The indeterminate input must carry no checked attribute");
+}
+
+/**
+ * Test that an indeterminate checkbox occupies an index in the same
+ * depth-first index space as the other states, so preview clicks address the
+ * right source line.
+ * See https://github.com/orgs/community/discussions/19199.
+ */
+- (void)testIndeterminateCheckboxSharesIndexSpace
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [ ] Open\n- [-] Partly done\n- [x] Done";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertTrue([html containsString:@"<input type=\"checkbox\" data-checkbox-index=\"0\">"],
+                  @"Unchecked task should have index 0");
+    XCTAssertTrue([html containsString:@"<input type=\"checkbox\" data-checkbox-state=\"indeterminate\" data-checkbox-index=\"1\">"],
+                  @"Indeterminate task should take index 1");
+    XCTAssertTrue([html containsString:@"<input type=\"checkbox\" checked data-checkbox-index=\"2\">"],
+                  @"Checked task should have index 2");
+}
+
+/**
+ * Test that an indented [-] is recognized as a marker, not left as literal
+ * text: the marker is matched at the start of the nested item's own text, so
+ * indentation must not change how it is treated.
+ * See https://github.com/orgs/community/discussions/19199.
+ */
+- (void)testIndentedIndeterminateCheckboxRendersAsTaskListItem
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [ ] Parent\n  - [-] Partly done";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertTrue([html containsString:@"data-checkbox-state=\"indeterminate\""],
+                  @"An indented [-] should still render as an indeterminate task");
+    XCTAssertTrue([html containsString:@"data-checkbox-index=\"1\""],
+                  @"The nested indeterminate task should be the second checkbox");
+    XCTAssertFalse([html containsString:@"[-]"],
+                   @"An indented [-] should not survive as literal text");
+}
+
+/**
+ * Test that near-miss markers are not accepted, matching the existing [] /
+ * [x ] / [ x] edge cases: a dash with anything else in the brackets is not a
+ * task state and must stay literal text.
+ * See https://github.com/orgs/community/discussions/19199.
+ */
+- (void)testMalformedIndeterminateMarkersStayLiteralText
+{
+    self.delegate.extensions = 0;
+    self.renderer.rendererFlags = HOEDOWN_HTML_USE_TASK_LIST;
+    self.dataSource.markdown = @"- [- ] Trailing space\n- [--] Two dashes";
+
+    [self.renderer parseMarkdown:self.dataSource.markdown];
+    NSString *html = [self.renderer currentHtml];
+
+    XCTAssertFalse([html containsString:@"data-checkbox-state=\"indeterminate\""],
+                   @"[-] and [--] are not valid task states");
+    XCTAssertFalse([html containsString:@"data-checkbox-index"],
+                   @"A malformed marker must not be given a checkbox index");
+    XCTAssertTrue([html containsString:@"[- ] Trailing space"],
+                  @"[- ] should stay literal text");
+    XCTAssertTrue([html containsString:@"[--] Two dashes"],
+                  @"[--] should stay literal text");
+}
+
 - (void)testStrikethrough
 {
     // Strikethrough requires the STRIKETHROUGH extension
@@ -435,6 +611,54 @@
              rendererFlags:rendFlags];
 }
 
+- (void)testHorizontalRulesHiddenWhenFlagSet
+{
+    int extFlags = 0;
+    int rendFlags = HOEDOWN_HTML_HIDE_HORIZONTAL_RULES;
+
+    NSString *markdown = @"Before rule.\n\n---\n\nAfter rule.\n\n***\n\n___";
+    NSString *html = [self renderMarkdown:markdown
+                            withExtensions:extFlags
+                             rendererFlags:rendFlags];
+
+    XCTAssertFalse([html containsString:@"<hr"],
+                   @"No <hr> should be emitted when HOEDOWN_HTML_HIDE_HORIZONTAL_RULES is set");
+    XCTAssertTrue([html containsString:@"Before rule."], @"Surrounding text should still render");
+    XCTAssertTrue([html containsString:@"After rule."], @"Surrounding text should still render");
+}
+
+- (void)testHorizontalRulesHiddenInBlockquotesAndLists
+{
+    int extFlags = 0;
+    int rendFlags = HOEDOWN_HTML_HIDE_HORIZONTAL_RULES;
+
+    NSString *markdown = @"> Quoted text.\n>\n> ---\n>\n> More quoted text.\n\n"
+                          @"- Item one\n- ---\n- Item two";
+    NSString *html = [self renderMarkdown:markdown
+                            withExtensions:extFlags
+                             rendererFlags:rendFlags];
+
+    XCTAssertFalse([html containsString:@"<hr"],
+                   @"No <hr> should be emitted inside blockquotes or lists");
+    XCTAssertTrue([html containsString:@"Quoted text."], @"Surrounding content should still render");
+    XCTAssertTrue([html containsString:@"Item one"], @"Surrounding content should still render");
+}
+
+- (void)testSetextHeadingNotTreatedAsHiddenRule
+{
+    int extFlags = 0;
+    int rendFlags = HOEDOWN_HTML_HIDE_HORIZONTAL_RULES;
+
+    NSString *markdown = @"Title\n---\n\nBody text.";
+    NSString *html = [self renderMarkdown:markdown
+                            withExtensions:extFlags
+                             rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:@"<h2"],
+                  @"A setext heading underline is not a horizontal rule and must still render as <h2>");
+    XCTAssertFalse([html containsString:@"<hr"], @"No actual rule was present in this input");
+}
+
 - (void)testMixedComplex
 {
     // Complex document with multiple GFM features enabled
@@ -453,7 +677,8 @@
 {
     // Test edge cases like empty input, special characters, etc.
     int extFlags = HOEDOWN_EXT_TABLES |
-                   HOEDOWN_EXT_FENCED_CODE;
+                   HOEDOWN_EXT_FENCED_CODE |
+                   HOEDOWN_EXT_SPACE_HEADERS;
     int rendFlags = 0;
 
     [self verifyGoldenFile:@"edge-cases"
@@ -542,6 +767,256 @@
     [self verifyGoldenFile:@"regression-issue25"
             withExtensions:extFlags
              rendererFlags:rendFlags];
+}
+
+/**
+ * The Issue #25 workaround appends "[]" to bracketed text that is followed
+ * by whitespace and "[". It applies only where a link reference is involved:
+ * where neither that text nor the bracket after it is the label of a
+ * reference definition, Hoedown would render the "[]" as text.
+ */
+- (void)testTaskItemStartingWithLinkHasNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:
+                          @"- [ ] [Open](https://example.com/1)\n"
+                          @"- [x] [Done](https://example.com/2)\n"
+                          @"- [-] [Partly](https://example.com/3)\n"
+                          @"- [ ] [Reference][ref]\n"
+                          @"\n"
+                          @"[ref]: https://example.com/4\n"
+                           withExtensions:0
+                            rendererFlags:HOEDOWN_HTML_USE_TASK_LIST];
+
+    XCTAssertFalse([html containsString:@"[]"],
+                   @"No empty brackets should be rendered. Got: %@", html);
+    XCTAssertTrue([html containsString:
+                      @"data-checkbox-index=\"0\"> "
+                      @"<a href=\"https://example.com/1\">Open</a>"],
+                  @"Unchecked item: checkbox, then link. Got: %@", html);
+    XCTAssertTrue([html containsString:
+                      @"checked data-checkbox-index=\"1\"> "
+                      @"<a href=\"https://example.com/2\">Done</a>"],
+                  @"Checked item: checkbox, then link. Got: %@", html);
+    XCTAssertTrue([html containsString:
+                      @"data-checkbox-index=\"2\"> "
+                      @"<a href=\"https://example.com/3\">Partly</a>"],
+                  @"Indeterminate item: checkbox, then link. Got: %@", html);
+    XCTAssertTrue([html containsString:
+                      @"data-checkbox-index=\"3\"> "
+                      @"<a href=\"https://example.com/4\">Reference</a>"],
+                  @"Reference link item: checkbox, then link. Got: %@", html);
+}
+
+- (void)testTaskItemAfterUnclosedBracketHasNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:
+                          @"Range [0, 1) is half-open.\n"
+                          @"\n"
+                          @"- [ ] [Issue](https://example.com/1)\n"
+                           withExtensions:0
+                            rendererFlags:HOEDOWN_HTML_USE_TASK_LIST];
+
+    XCTAssertFalse([html containsString:@"[]"],
+                   @"No empty brackets should be rendered. Got: %@", html);
+    XCTAssertTrue([html containsString:
+                      @"data-checkbox-index=\"0\"> "
+                      @"<a href=\"https://example.com/1\">Issue</a>"],
+                  @"A bracket left open in an earlier paragraph should not "
+                  @"matter. Got: %@", html);
+}
+
+- (void)testBracketedTextBeforeLinkHasNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:
+                          @"[WIP] [Fix the bug](https://example.com/1)\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<p>[WIP] "
+                      @"<a href=\"https://example.com/1\">Fix the bug</a></p>"],
+                  @"Bracketed text before a link should stay as typed. "
+                  @"Got: %@", html);
+}
+
+- (void)testBracketedTextBeforeBracketedTextHasNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:@"See [1] [2] for details\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:@"<p>See [1] [2] for details</p>"],
+                  @"Bracketed text should stay as typed. Got: %@", html);
+}
+
+- (void)testCodeSpanBracketsHaveNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:@"Use `a[0] [1]` here\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:@"<code>a[0] [1]</code>"],
+                  @"Code span should stay as typed. Got: %@", html);
+}
+
+- (void)testFootnoteReferencesHaveNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:
+                          @"One[^1] [^2]\n"
+                          @"\n"
+                          @"[^1]: first\n"
+                          @"[^2]: second\n"
+                           withExtensions:HOEDOWN_EXT_FOOTNOTES
+                            rendererFlags:0];
+
+    XCTAssertFalse([html containsString:@"[]"],
+                   @"No empty brackets should be rendered. Got: %@", html);
+    XCTAssertTrue([html containsString:@"id=\"fnref1\""]
+                      && [html containsString:@"id=\"fnref2\""],
+                  @"Both footnote references should render. Got: %@", html);
+}
+
+- (void)testBracketedTextBeforeFootnoteReferenceHasNoEmptyBrackets
+{
+    NSString *html = [self renderMarkdown:
+                          @"Text [sic] [^1]\n"
+                          @"\n"
+                          @"[^1]: note\n"
+                           withExtensions:HOEDOWN_EXT_FOOTNOTES
+                            rendererFlags:0];
+
+    XCTAssertFalse([html containsString:@"[]"],
+                   @"No empty brackets should be rendered. Got: %@", html);
+    XCTAssertTrue([html containsString:@"Text [sic] <sup id=\"fnref1\""],
+                  @"Text and footnote reference should render. Got: %@",
+                  html);
+}
+
+// The cases below render the same with and without the checks that leave
+// text as typed; each one fails if a part of those checks is wrong.
+
+- (void)testShortcutLinkLabelIsMatchedCaseInsensitively
+{
+    NSString *html = [self renderMarkdown:
+                          @"[Foo] [bar] here\n"
+                          @"\n"
+                          @"[foo]: https://example.com/foo\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"https://example.com/foo\">Foo</a> "
+                      @"[bar] here"],
+                  @"A shortcut link before other brackets should render. "
+                  @"Got: %@", html);
+}
+
+- (void)testBracketedTextIsNotPairedWithFollowingLabel
+{
+    NSString *html = [self renderMarkdown:
+                          @"[x] [Bar] here\n"
+                          @"\n"
+                          @"[bar]: https://example.com/bar\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:@"[x]"],
+                  @"Bracketed text should stay text. Got: %@", html);
+    XCTAssertFalse([html containsString:@">x</a>"],
+                   @"Bracketed text should not become a link to the "
+                   @"reference after it. Got: %@", html);
+}
+
+- (void)testAdjacentCaretLabelsAreShortcutLinksWithoutFootnotes
+{
+    NSString *html = [self renderMarkdown:
+                          @"[^a] [^b]\n"
+                          @"\n"
+                          @"[^a]: https://example.com/a\n"
+                          @"[^b]: https://example.com/b\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"https://example.com/a\">^a</a> "
+                      @"<a href=\"https://example.com/b\">^b</a>"],
+                  @"With footnotes off, \"[^a]\" is an ordinary link "
+                  @"reference. Got: %@", html);
+}
+
+- (void)testShortcutLinkWrappedInBlockQuoteStillRenders
+{
+    NSString *html = [self renderMarkdown:
+                          @"> Read the [user\n"
+                          @"> guide] [sic] carefully.\n"
+                          @"\n"
+                          @"[user guide]: https://example.com/guide\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"https://example.com/guide\">user\nguide</a>"],
+                  @"A label wrapped inside a block quote should still "
+                  @"link. Got: %@", html);
+}
+
+- (void)testShortcutLinkInsideOpenBracketStillRenders
+{
+    NSString *html = [self renderMarkdown:
+                          @"[x [y] [z] end\n"
+                          @"\n"
+                          @"[y]: https://example.com/y\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"https://example.com/y\">y</a>"],
+                  @"A shortcut link after an open bracket should still "
+                  @"link. Got: %@", html);
+}
+
+- (void)testShortcutLinkWithEscapedBracketInLabelStillRenders
+{
+    NSString *html = [self renderMarkdown:
+                          @"\\][O \\[y] [z] end\n"
+                          @"\n"
+                          @"[O \\[y]: https://example.com/o\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"https://example.com/o\">O [y</a>"],
+                  @"A label containing an escaped bracket should still "
+                  @"link. Got: %@", html);
+}
+
+- (void)testShortcutLinkLabelWithTabStillRenders
+{
+    NSString *html = [self renderMarkdown:
+                          @"[a\tb] [c] end\n"
+                          @"\n"
+                          @"[a  b]: https://example.com/ab\n"
+                           withExtensions:0
+                            rendererFlags:0];
+
+    XCTAssertTrue([html containsString:@"href=\"https://example.com/ab\""],
+                  @"A label whose tab Hoedown expands should still link. "
+                  @"Got: %@", html);
+}
+
+- (void)testTaskItemsBeforeShortcutLinkKeepTheirCheckboxes
+{
+    NSString *html = [self renderMarkdown:
+                          @"- [ ] [foo]\n"
+                          @"- [ ] bar\n"
+                          @"\n"
+                          @"[foo]: https://example.com/foo\n"
+                           withExtensions:0
+                            rendererFlags:HOEDOWN_HTML_USE_TASK_LIST];
+
+    XCTAssertTrue([html containsString:@"data-checkbox-index=\"0\""]
+                      && [html containsString:@"data-checkbox-index=\"1\""],
+                  @"Both items should keep their checkboxes. Got: %@", html);
 }
 
 #pragma mark - Edge Case Tests
@@ -689,8 +1164,8 @@
                                 rendererFlags:rendFlags];
 
     XCTAssertNotNil(crlfHtml, @"CRLF content should produce non-nil HTML");
-    XCTAssertTrue([crlfHtml containsString:@"<h1>"],
-                  @"CRLF heading should render as <h1>");
+    XCTAssertTrue([crlfHtml containsString:@"<h1 "],
+                  @"CRLF heading should render as an <h1> element");
     XCTAssertTrue([crlfHtml containsString:@"Heading"],
                   @"CRLF heading text should appear in output");
     XCTAssertTrue([crlfHtml containsString:@"<p>"],
@@ -751,6 +1226,483 @@
                   @"CRLF fenced code content should appear in output");
     XCTAssertEqualObjects(lfHtml, crlfHtml,
                           @"CRLF and LF fenced-code-after-text should produce identical HTML");
+}
+
+
+#pragma mark - Heading Anchor ID Tests
+
+// Headings should always receive a text-derived id attribute so that
+// CommonMark/GFM-style anchor links like [text](#section) navigate to
+// the corresponding heading in the preview.
+
+- (void)testHeadingHasSlugBasedAnchorId
+{
+    NSString *html = [self renderMarkdown:@"## Foo Bar"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"foo-bar\""],
+                  @"Heading should have a slug-based id derived from its text. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdPreservesUTF8
+{
+    NSString *html = [self renderMarkdown:@"## Introducción"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"introducción\""],
+                  @"Heading id should preserve UTF-8 multi-byte characters. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdStripsPunctuation
+{
+    NSString *html = [self renderMarkdown:@"# Hello, World!"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"hello-world\""],
+                  @"Heading id should drop ASCII punctuation. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdEmittedWithoutTOCPreference
+{
+    // Regression guard: ids must be emitted regardless of the
+    // "Detect TOC token" preference state.
+    self.delegate.renderTOC = NO;
+    NSString *html = [self renderMarkdown:@"### Some Section"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"some-section\""],
+                  @"Heading id must be emitted independent of TOC preference. Got: %@", html);
+}
+
+// Rendered heading content always escapes special characters to HTML entities
+// (&amp; / &lt; / &gt; ...), so the slug must skip &...; sequences the same way
+// it already skips <...> tags. Otherwise literal letters leak into the id and
+// anchor links like [text](#qa) silently fail to navigate.
+
+- (void)testHeadingAnchorIdSkipsAmpEntity
+{
+    // "Q&A" renders as "Q&amp;A"; the slug must be "qa", not "qampa".
+    NSString *html = [self renderMarkdown:@"## Q&A"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"qa\""],
+                  @"Heading id must skip the &amp; entity. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdSkipsLtGtEntity
+{
+    // "A < B" renders as "A &lt; B"; the entity is skipped like GitHub drops
+    // the raw "<", but (matching GitHub's no-collapse behavior) the two
+    // spaces surrounding it each become their own hyphen: "a--b", not "a-b"
+    // or "a-lt-b".
+    NSString *html = [self renderMarkdown:@"## A < B"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"a--b\""],
+                  @"Heading id must skip the &lt; entity. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdSkipsMultipleEntities
+{
+    // "Tips & Tricks" renders as "Tips &amp; Tricks"; the entity is skipped
+    // like GitHub drops the raw "&", but (matching GitHub's no-collapse
+    // behavior) the two spaces surrounding it each become their own hyphen:
+    // "tips--tricks", not "tips-tricks" or "tips-amp-tricks".
+    NSString *html = [self renderMarkdown:@"## Tips & Tricks"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"tips--tricks\""],
+                  @"Heading id must skip every HTML entity. Got: %@", html);
+}
+
+// Documents the current slug contract: identical headings are not uniquified,
+// so "## C" and "## C++" both collapse to id="c". This pins the behavior so a
+// future change to deduplication is a conscious decision, not a silent side
+// effect.
+
+- (void)testDuplicateHeadingsCollapseToSameId
+{
+    NSString *html = [self renderMarkdown:@"## C\n\n## C++\n"
+                           withExtensions:0
+                            rendererFlags:0];
+    NSUInteger firstC = [html rangeOfString:@"id=\"c\""].location;
+    NSUInteger secondC = [html rangeOfString:@"id=\"c\""
+                                  options:0
+                                    range:NSMakeRange(firstC + 1, html.length - firstC - 1)].location;
+    XCTAssertNotEqual(firstC, NSNotFound, @"First heading should have id=\"c\". Got: %@", html);
+    XCTAssertNotEqual(secondC, NSNotFound, @"Second heading should also have id=\"c\". Got: %@", html);
+}
+
+// Because this PR changes both the heading id and the TOC href, lock in the
+// navigation guarantee: the TOC href must equal the heading id for the same
+// heading text.
+
+- (void)testTOCHrefMatchesHeadingId
+{
+    self.delegate.renderTOC = YES;
+    NSString *html = [self renderMarkdown:@"[TOC]\n\n## Foo Bar"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"href=\"#foo-bar\""],
+                  @"TOC entry must link to the heading slug. Got: %@", html);
+    XCTAssertTrue([html containsString:@"id=\"foo-bar\""],
+                  @"Heading must carry the matching id. Got: %@", html);
+}
+
+// GitHub-slugger parity (github-slugger semantics). Unicode punctuation and
+// symbols (em/en dashes, curly quotes, ellipsis, the Latin-1 ¡-¿ block, etc.)
+// are dropped rather than passed through raw, Latin-1 uppercase letters are
+// lowercased, and each space/tab maps to exactly one hyphen without
+// collapsing runs. Context: #471.
+
+- (void)testHeadingAnchorIdDropsEmDash
+{
+    NSString *html = [self renderMarkdown:@"## Pregunta 5 — Cobro de AWS Lambda"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"pregunta-5--cobro-de-aws-lambda\""],
+                  @"Em dash must be dropped, not passed through raw. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdLowercasesLatin1Uppercase
+{
+    NSString *html = [self renderMarkdown:@"## Índice"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"índice\""],
+                  @"Latin-1 uppercase letters must be lowercased. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdDropsInvertedQuestionMark
+{
+    NSString *html = [self renderMarkdown:@"## ¿Qué es AWS?"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"qué-es-aws\""],
+                  @"Inverted question mark and trailing '?' must be dropped. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdDropsEnDashBetweenWords
+{
+    NSString *html = [self renderMarkdown:@"## Conexión on-premises–AWS"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"conexión-on-premisesaws\""],
+                  @"En dash between words must be dropped with no hyphen left behind. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdDoesNotCollapseHyphenRuns
+{
+    NSString *html = [self renderMarkdown:@"## Foo --- Bar"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"foo-----bar\""],
+                  @"Consecutive spaces/hyphens must not collapse. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdKeepsUnchangedForOrdinaryUnicode
+{
+    NSString *html = [self renderMarkdown:@"## Introducción"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"introducción\""],
+                  @"Ordinary accented letters must pass through unchanged. Got: %@", html);
+}
+
+// Sanity check against a real-world heading (verbatim, not modified) from the
+// AWS certification study notes that originally surfaced this mismatch with
+// GitHub's slug algorithm.
+
+- (void)testHeadingAnchorIdMatchesGitHubForRealWorldHeading
+{
+    NSString *html = [self renderMarkdown:@"### Pregunta 16 — Conexión privada y consistente on-premises–AWS"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"pregunta-16--conexión-privada-y-consistente-on-premisesaws\""],
+                  @"Heading id must match GitHub's slug for real-world content. Got: %@", html);
+}
+
+- (void)testHeadingAnchorIdFallsBackToSectionForPunctuationOnlyHeading
+{
+    NSString *html = [self renderMarkdown:@"## ¡¿?!"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"section\""],
+                  @"A punctuation-only heading must fall back to the 'section' id. Got: %@", html);
+}
+
+#pragma mark - GitHub-slugger Parity: UTF-8 Decoder Coverage (#503)
+
+// These exercise decode_utf8_codepoint through the render path -- the newest
+// and most intricate code in the slug algorithm. Ground truth for every parity
+// assertion was captured by running github-slugger on the same input.
+// Related to #503, #471.
+
+// Valid 3-byte UTF-8 (CJK): decoded and, as ordinary letters, passed through
+// unchanged -- github-slugger parity ("日本語" -> "日本語").
+- (void)testHeadingAnchorIdPassesThroughThreeByteCJK
+{
+    NSString *html = [self renderMarkdown:@"## 日本語"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"日本語\""],
+                  @"Three-byte CJK codepoints must pass through unchanged. Got: %@", html);
+}
+
+// The U+00D7 (×) / U+00DE (Þ) boundary, symbol side: the multiplication sign is
+// dropped while surrounding text stays -- "3×4 Grid" -> "34-grid".
+- (void)testHeadingAnchorIdDropsMultiplicationSignAtBoundary
+{
+    NSString *html = [self renderMarkdown:@"## 3×4 Grid"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"34-grid\""],
+                  @"The U+00D7 multiplication sign must be dropped. Got: %@", html);
+}
+
+// The same boundary, letter side: Þ (U+00DE) and Ð (U+00D0) both lowercase to
+// their two-byte forms -- "Þorn Ðeth" -> "þorn-ðeth".
+- (void)testHeadingAnchorIdLowercasesLatin1BoundaryLetters
+{
+    NSString *html = [self renderMarkdown:@"## Þorn Ðeth"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"þorn-ðeth\""],
+                  @"Þ and Ð must lowercase to þ and ð. Got: %@", html);
+}
+
+// Back-to-back dropped codepoints (em dash, en dash, ellipsis) collapse to
+// nothing, leaving no stray hyphens -- "Foo—–…Bar" -> "foobar".
+- (void)testHeadingAnchorIdDropsConsecutivePunctuationCodepoints
+{
+    NSString *html = [self renderMarkdown:@"## Foo—–…Bar"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"foobar\""],
+                  @"Consecutive dropped punctuation must leave no hyphens. Got: %@", html);
+}
+
+// Valid 4-byte UTF-8 (emoji) is decoded and passed through raw. This is a
+// documented scope boundary, NOT github-slugger parity: github-slugger drops
+// emoji ("😀 Hi" -> "-hi"), but our algorithm only classifies the Latin-1 and
+// General Punctuation ranges and passes every other codepoint through, so the
+// emoji survives. The test pins today's behavior.
+- (void)testHeadingAnchorIdPassesThroughFourByteEmoji
+{
+    NSString *html = [self renderMarkdown:@"## 😀 Hi"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"😀-hi\""],
+                  @"Four-byte emoji must be decoded and passed through raw. Got: %@", html);
+}
+
+#pragma mark - GitHub-slugger Parity: Leading Hyphen (#503)
+
+// A heading that starts with dropped punctuation followed by a space yields a
+// leading hyphen. Verified against github-slugger ("— Título" -> "-título"),
+// so the leading hyphen is intentional GitHub parity, not a bug. Related to
+// #503.
+- (void)testHeadingAnchorIdKeepsLeadingHyphenFromDroppedPunctuation
+{
+    NSString *html = [self renderMarkdown:@"## — Título"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"-título\""],
+                  @"A leading dropped em dash + space must yield a leading hyphen. Got: %@", html);
+}
+
+#pragma mark - GitHub-slugger Parity: Scope Boundary (#503)
+
+// Documented divergence: github-slugger lowercases every script via
+// String.toLowerCase() ("Привет Мир" -> "привет-мир"), but our algorithm only
+// lowercases the Latin-1 range and passes every other letter through raw, so
+// Cyrillic keeps its original case. This pins today's behavior to make the
+// scope boundary explicit for future readers. Related to #503, #471.
+- (void)testHeadingAnchorIdDoesNotLowercaseCyrillic
+{
+    NSString *html = [self renderMarkdown:@"## Привет Мир"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"Привет-Мир\""],
+                  @"Cyrillic is passed through without lowercasing (scope boundary). Got: %@", html);
+}
+
+// Same scope boundary for Greek: github-slugger gives "καλημέρα-κόσμε"; we keep
+// the original case.
+- (void)testHeadingAnchorIdDoesNotLowercaseGreek
+{
+    NSString *html = [self renderMarkdown:@"## Καλημέρα Κόσμε"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"Καλημέρα-Κόσμε\""],
+                  @"Greek is passed through without lowercasing (scope boundary). Got: %@", html);
+}
+
+#pragma mark - Empty Heading Crash Regression (#479)
+
+// A lone setext underline ('-' or '=') with no preceding text makes Hoedown
+// emit a heading whose content is empty. The slug buffer must not be created
+// with a zero unit, or Hoedown's hoedown_buffer_grow assertion aborts the
+// whole app on the background render queue. These render through the real
+// parse path, so before the fix they crash the test process outright.
+// Related to #479.
+
+- (void)testLoneHyphenHeadingDoesNotCrash
+{
+    NSString *html = [self renderMarkdown:@"-"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"section\""],
+                  @"Empty setext heading must render with the fallback id without "
+                  @"crashing. Got: %@", html);
+}
+
+- (void)testLoneEqualsHeadingDoesNotCrash
+{
+    NSString *html = [self renderMarkdown:@"="
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"id=\"section\""],
+                  @"Empty setext H1 heading must render with the fallback id "
+                  @"without crashing. Got: %@", html);
+}
+
+- (void)testReportedHyphenCrashInputRenders
+{
+    // Exact document from the issue: it ends in a lone '-' after a blank line,
+    // which Hoedown treats as an empty setext heading underline.
+    NSString *html = [self renderMarkdown:@"_ - _ - _ -\n-\n\n-"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertNotNil(html,
+                  @"Reported crash input must render to a non-nil string.");
+    XCTAssertTrue([html containsString:@"id=\"section\""],
+                  @"The trailing empty heading must render with the fallback id. "
+                  @"Got: %@", html);
+}
+
+- (void)testEmptyHeadingWithTOCDoesNotCrash
+{
+    // The TOC header renderer has the same buffer-creation pattern and must
+    // also survive empty heading content.
+    self.delegate.renderTOC = YES;
+    NSString *html = [self renderMarkdown:@"[TOC]\n\n-"
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertNotNil(html,
+                  @"Empty heading with TOC enabled must render without crashing.");
+}
+
+- (void)testPastingURLPreservesRenderedInlineMarkdown
+{
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    NSMutableArray *savedItems = [NSMutableArray array];
+    for (NSPasteboardItem *item in board.pasteboardItems) {
+        NSPasteboardItem *copy = [[NSPasteboardItem alloc] init];
+        for (NSString *type in item.types) {
+            NSData *data = [item dataForType:type];
+            if (data) [copy setData:data forType:type];
+        }
+        [savedItems addObject:copy];
+    }
+    @try {
+        [board clearContents];
+        [board setString:@"https://example.com/a)" forType:NSPasteboardTypeString];
+        NSArray *selections = @[@"![logo](logo.png)", @"my\\_var", @"`my\\_var`", @"**bold**"];
+        for (NSString *selection in selections) {
+            MPEditorView *view = [[MPEditorView alloc] initWithFrame:NSZeroRect];
+            view.string = selection;
+            view.selectedRange = NSMakeRange(0, selection.length);
+            [view paste:nil];
+            NSString *expected = [NSString stringWithFormat:@"[%@](https://example.com/a%%29)", selection];
+            XCTAssertEqualObjects(view.string, expected);
+            NSString *html = [self renderMarkdown:view.string withExtensions:0 rendererFlags:0];
+            NSString *selectionHTML = [self renderMarkdown:selection withExtensions:0 rendererFlags:0];
+            NSString *contents = [selectionHTML stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            XCTAssertTrue([contents hasPrefix:@"<p>"] && [contents hasSuffix:@"</p>"]);
+            contents = [contents substringWithRange:NSMakeRange(3, contents.length - 7)];
+            NSString *expectedAnchor = [NSString stringWithFormat:@"<a href=\"https://example.com/a%%29\">%@</a>", contents];
+            XCTAssertTrue([html containsString:expectedAnchor], @"%@ rendered as %@", selection, html);
+        }
+    } @finally {
+        [board clearContents];
+        if (savedItems.count) [board writeObjects:savedItems];
+    }
+}
+
+#pragma mark - ATX Heading Requires a Space
+
+/**
+ * Render with the extension flags the app itself uses, so these tests fail if
+ * the production flag builder stops requiring a space after the hashes.
+ */
+- (NSString *)renderWithProductionFlags:(NSString *)markdown
+{
+    int flags = [MPPreferences sharedInstance].extensionFlags;
+    return [self renderMarkdown:markdown
+                 withExtensions:flags
+                  rendererFlags:0];
+}
+
+- (void)testProductionFlagsRequireSpaceInATXHeadings
+{
+    int flags = [MPPreferences sharedInstance].extensionFlags;
+    XCTAssertTrue(flags & HOEDOWN_EXT_SPACE_HEADERS,
+                  @"The app's extension flags must require a space after #");
+}
+
+- (void)testHashFollowedByTextIsNotAHeading
+{
+    NSString *html = [self renderWithProductionFlags:@"#198 fixed\n"];
+    XCTAssertTrue([html containsString:@"<p>#198 fixed</p>"], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testWrappedLineStartingWithIssueNumberStaysInParagraph
+{
+    NSString *html =
+        [self renderWithProductionFlags:@"Reported in\n#198 and fixed later\n"];
+    NSString *expected = @"<p>Reported in\n#198 and fixed later</p>";
+    XCTAssertTrue([html containsString:expected], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testIssueNumberInBlockquoteIsNotAHeading
+{
+    NSString *html = [self renderWithProductionFlags:@"> #198 fixed\n"];
+    XCTAssertTrue([html containsString:@"<p>#198 fixed</p>"], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testATXHeadingsWithSpaceStillRender
+{
+    XCTAssertTrue([[self renderWithProductionFlags:@"# Title\n"]
+                   containsString:@"<h1"]);
+    XCTAssertTrue([[self renderWithProductionFlags:@"### Three\n"]
+                   containsString:@"<h3"]);
+    XCTAssertTrue([[self renderWithProductionFlags:@"# Title #\n"]
+                   containsString:@"<h1"]);
+}
+
+- (void)testATXHeadingWithTabStillRenders
+{
+    // Hoedown expands tabs before checking for the space.
+    NSString *html = [self renderWithProductionFlags:@"#\tTitle\n"];
+    XCTAssertTrue([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testRealHeadingAfterIssueNumberLineStillRenders
+{
+    NSString *html = [self renderWithProductionFlags:@"#198 notes\n\n# Real\n"];
+    XCTAssertTrue([html containsString:@"<p>#198 notes</p>"], @"%@", html);
+    XCTAssertTrue([html containsString:@"<h1"], @"%@", html);
+}
+
+- (void)testSevenHashesIsNotAHeading
+{
+    NSString *html = [self renderWithProductionFlags:@"####### seven\n"];
+    XCTAssertTrue([html containsString:@"<p>####### seven</p>"], @"%@", html);
+    XCTAssertFalse([html containsString:@"<h"], @"%@", html);
 }
 
 @end

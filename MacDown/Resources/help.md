@@ -41,19 +41,19 @@ Before I tell you about all the extra syntaxes and capabilities I have, I'll int
 
 To force a line break, put two spaces and a newline (return) at the end of the line.
 
-* This two-line bullet
+* This two-line bullet (with no extra space before newline)
 won't break
 
-* This two-line bullet
+* This two-line bullet (with two spaces before newline)  
 will break
 
 Here is the code:
 
 ```markdown
-* This two-line bullet
+* This two-line bullet (with no extra space before newline)
 won't break
 
-* This two-line bullet  
+* This two-line bullet (with two spaces before newline)  
 will break
 ```
 
@@ -318,10 +318,13 @@ or (in MathML)
     * [x] I support nesting
     * [x] I support ordered *and* unordered lists
 2. [x] I support clicking checkboxes directly in the preview window to toggle them
+3. [-] I can mark a task as partly done with `[-]`, which renders as a dash
+
+Clicking a `[-]` checkbox in the preview marks it as done; to put a task back into the partly-done state, type `[-]` in the source.
 
 ### Jekyll front-matter
 
-If you like, I can display Jekyll front-matter in a nice table. Just make sure you put the front-matter at the very beginning of the file, and fence it with `---`. For example:
+If front-matter detection is enabled, I exclude Jekyll front-matter from the rendered body. Put the front-matter at the very beginning of the file, and fence it with `---`. For example:
 
 ```yaml
 ---
@@ -354,7 +357,7 @@ This is where I keep preferences related to the behavior and styling of the edit
 
 My editor provides syntax highlighting. You can edit the base font and the coloring/sizing theme. I provided some default themes (courtesy of [Mou](http://mouapp.com)’s creator, Chen Luo) if you don’t know where to start.
 
-You can also edit, or even add new themes if you want to! Just click the ***Reveal*** button, and start moving things around. Remember to use the correct file extension (`.styles`), though. I’m picky about that.
+You can also add your own themes if you want to! Just click the ***Reveal*** button and put them in the `Themes` folder it shows you. Remember to use the correct file extension (`.style`), though. I’m picky about that. To change one of my themes, copy it from `MacDown 3000.app/Contents/Resources/Themes` into that folder and edit the copy: a theme there takes the place of mine with the same name.
 
 I offer auto-completion and other functions to ease your editing experience. If you don't like it, however, you can turn them off.
 

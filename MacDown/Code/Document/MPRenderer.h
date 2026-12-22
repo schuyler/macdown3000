@@ -10,6 +10,11 @@
 @protocol MPRendererDataSource;
 @protocol MPRendererDelegate;
 
+// The MathJax loader URL the preview requests. The bundle serves this and the
+// TeX fonts locally (see -[MPDocument webView:resource:willSendRequest:…]), so
+// MPDocument matches requests against this origin.
+extern NSString * const kMPMathJaxCDN;
+
 
 typedef NS_ENUM(NSUInteger, MPCodeBlockAccessoryType)
 {
@@ -33,12 +38,31 @@ typedef NS_ENUM(NSUInteger, MPCodeBlockAccessoryType)
 - (void)render;
 
 - (NSString *)currentHtml;
+
+/**
+ * Renders the Markdown the way a parse does, with the delegate's current
+ * options, but writes every task list checkbox without its state. The states
+ * come back in *states, in the order of data-checkbox-index: one character
+ * each, ' ' unchecked, 'x' checked, '-' indeterminate. Two texts that differ
+ * only in the states of their checkboxes therefore give equal HTML.
+ *
+ * The renderer's own state (current HTML, languages) is left alone, and
+ * checkboxes are looked for whether or not task lists are turned on.
+ */
+- (NSString *)checkboxProbeHTMLForMarkdown:(NSString *)markdown
+                                    states:(NSString **)states;
 - (NSString *)HTMLForExportWithStyles:(BOOL)withStyles
                          highlighting:(BOOL)withHighlighting;
 
 /// Set a cache-busting timestamp for a local resource path.
 /// The timestamp will be appended as ?t=<value> on the next render.
 - (void)setTimestamp:(NSTimeInterval)timestamp forResourcePath:(NSString *)path;
+
+/// Give a local resource path a cache-busting timestamp it has not had: the
+/// current time in whole seconds, or one second past the path's previous
+/// timestamp when the current second is not later than it. Returns the
+/// timestamp.
+- (NSTimeInterval)bumpTimestampForResourcePath:(NSString *)path;
 
 /// Clear all cache-busting timestamps.
 - (void)clearResourceTimestamps;

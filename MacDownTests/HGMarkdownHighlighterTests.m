@@ -9,9 +9,12 @@
 //
 
 #import <XCTest/XCTest.h>
+#import <Cocoa/Cocoa.h>
 #import "HGMarkdownHighlighter.h"
 #import "HGMarkdownHighlightingStyle.h"
 #import "pmh_definitions.h"
+#import "pmh_parser.h"
+#import "MPUtilities.h"
 
 
 @interface HGMarkdownHighlighterTests : XCTestCase
@@ -329,6 +332,79 @@
 }
 
 
+#pragma mark - Full-Range Clear Regression Tests (Issue #376)
+
+// Issue #376: toggling a checkbox in the preview replaces the editor's entire
+// text storage via -replaceCharactersInRange:withString:, which leaves the
+// inserted text carrying character 0's attributes — e.g. a leading heading's
+// oversized font smeared across the whole document. The bug surfaced because
+// -parseAndHighlightNow ultimately calls -applyVisibleRangeHighlighting, which
+// clears and restyles only the on-screen range; a full-document
+// -clearHighlighting is required to wipe the smear from off-screen content.
+// This test pins the load-bearing behavior deterministically (no async parse).
+// The #376 symptom was "heading size and color", so both the smeared font size
+// and the smeared foreground color are asserted.
+- (void)testClearHighlightingResetsSmearedHeadingStyleAcrossFullRange
+{
+    NSTextView *textView =
+        [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 400, 400)];
+    textView.font = [NSFont systemFontOfSize:12.0];
+    textView.textColor = [NSColor blackColor];
+    textView.string = @"# Heading\n\n- [ ] task item\n";
+
+    HGMarkdownHighlighter *hl =
+        [[HGMarkdownHighlighter alloc] initWithTextView:textView];
+    hl.targetTextView = textView;
+    // Capture the clear/default baselines (default text size, trait mask, color)
+    // the same way the document does before highlighting.
+    [hl readClearTextStylesFromTextView];
+
+    // Simulate the smear: a heading-sized font AND a heading color applied across
+    // the ENTIRE range, exactly what replaceCharactersInRange:withString: produces
+    // when character 0 belongs to a heading.
+    NSTextStorage *storage = textView.textStorage;
+    NSRange fullRange = NSMakeRange(0, storage.length);
+    [storage addAttribute:NSFontAttributeName
+                    value:[NSFont systemFontOfSize:24.0]
+                    range:fullRange];
+    [storage addAttribute:NSForegroundColorAttributeName
+                    value:[NSColor redColor]
+                    range:fullRange];
+
+    NSUInteger listItemOffset = [textView.string rangeOfString:@"task"].location;
+    XCTAssertNotEqual(listItemOffset, (NSUInteger)NSNotFound,
+                      @"Test fixture should contain the list item text");
+
+    // Precondition: the heading font/color really did smear onto the list item.
+    NSFont *smearedFont = [storage attribute:NSFontAttributeName
+                                     atIndex:listItemOffset
+                              effectiveRange:NULL];
+    XCTAssertEqualWithAccuracy(smearedFont.pointSize, 24.0, 0.01,
+                               @"Precondition: heading font should smear onto the list item");
+    NSColor *smearedColor = [storage attribute:NSForegroundColorAttributeName
+                                       atIndex:listItemOffset
+                                effectiveRange:NULL];
+    XCTAssertEqualObjects(smearedColor, [NSColor redColor],
+                          @"Precondition: heading color should smear onto the list item");
+
+    // The fix: a full-range clear must wipe the off-screen smear.
+    [hl clearHighlighting];
+
+    NSFont *clearedFont = [storage attribute:NSFontAttributeName
+                                     atIndex:listItemOffset
+                              effectiveRange:NULL];
+    XCTAssertEqualWithAccuracy(clearedFont.pointSize, 12.0, 0.01,
+                               @"clearHighlighting should reset the smeared font to the body size "
+                               @"across the full document, not leave off-screen text heading-sized");
+    NSColor *clearedColor = [storage attribute:NSForegroundColorAttributeName
+                                       atIndex:listItemOffset
+                                effectiveRange:NULL];
+    XCTAssertNotEqualObjects(clearedColor, [NSColor redColor],
+                             @"clearHighlighting should reset the smeared foreground color "
+                             @"across the full document, not leave off-screen text heading-colored");
+}
+
+
 #pragma mark - HandleStyleParsingError Tests
 
 - (void)testHandleStyleParsingErrorWithNilInfo
@@ -463,6 +539,153 @@
     }
 
     XCTAssertNoThrow([self.highlighter deactivate], @"Should be stable after rapid toggling");
+}
+
+
+#pragma mark - Bundled Theme HTML Coloring Tests (Issue #443)
+
+// Returns the parsed style matching the given element type, or nil if the
+// stylesheet does not define one.
+- (HGMarkdownHighlightingStyle *)styleForType:(pmh_element_type)type
+                                  inStylesheet:(NSString *)stylesheet
+{
+    HGMarkdownHighlighter *hl = [[HGMarkdownHighlighter alloc] init];
+    [hl applyStylesFromStylesheet:stylesheet withErrorHandler:nil];
+    for (HGMarkdownHighlightingStyle *style in hl.styles) {
+        if (style.elementType == type)
+            return style;
+    }
+    return nil;
+}
+
+// Every bundled editor theme should color inline HTML so that markup such as
+// <br> or <span> stands out from body text in the editor.
+- (void)testAllBundledThemesDefineHTMLForegroundColor
+{
+    // The themes bundled with the app, which MacDown reads directly.
+    NSArray *themePaths = [[NSBundle mainBundle]
+        pathsForResourcesOfType:kMPThemeFileExtension
+                    inDirectory:kMPThemesDirectoryName];
+    XCTAssertTrue(themePaths.count > 0,
+                  @"Should find bundled editor themes to test");
+
+    for (NSString *path in themePaths) {
+        NSString *name = path.lastPathComponent;
+        NSString *stylesheet = MPReadFileOfPath(path);
+        XCTAssertTrue(stylesheet.length > 0,
+                      @"Theme '%@' should have readable content", name);
+
+        HGMarkdownHighlightingStyle *htmlStyle =
+            [self styleForType:pmh_HTML inStylesheet:stylesheet];
+        XCTAssertNotNil(htmlStyle,
+                        @"Theme '%@' should define an HTML style", name);
+        XCTAssertNotNil(htmlStyle.attributesToAdd[NSForegroundColorAttributeName],
+                        @"Theme '%@' HTML style should set a foreground color",
+                        name);
+    }
+}
+
+// Every bundled editor theme should also color block-level HTML (e.g. a
+// <div>...</div> block) so it is visually distinct in the editor.
+- (void)testAllBundledThemesDefineHTMLBlockForegroundColor
+{
+    // The themes bundled with the app, which MacDown reads directly.
+    NSArray *themePaths = [[NSBundle mainBundle]
+        pathsForResourcesOfType:kMPThemeFileExtension
+                    inDirectory:kMPThemesDirectoryName];
+    XCTAssertTrue(themePaths.count > 0,
+                  @"Should find bundled editor themes to test");
+
+    for (NSString *path in themePaths) {
+        NSString *name = path.lastPathComponent;
+        NSString *stylesheet = MPReadFileOfPath(path);
+        XCTAssertTrue(stylesheet.length > 0,
+                      @"Theme '%@' should have readable content", name);
+
+        HGMarkdownHighlightingStyle *htmlBlockStyle =
+            [self styleForType:pmh_HTMLBLOCK inStylesheet:stylesheet];
+        XCTAssertNotNil(htmlBlockStyle,
+                        @"Theme '%@' should define an HTMLBLOCK style", name);
+        XCTAssertNotNil(htmlBlockStyle.attributesToAdd[NSForegroundColorAttributeName],
+                        @"Theme '%@' HTMLBLOCK style should set a foreground color",
+                        name);
+    }
+}
+
+#pragma mark - ATX Heading Detection Tests
+
+// Parses `markdown` with the editor highlighter's grammar and returns the
+// matched text of every ATX heading element of the given level.
+- (NSArray<NSString *> *)headingsAtLevel:(int)level
+                              inMarkdown:(NSString *)markdown
+{
+    NSData *utf8 = [markdown dataUsingEncoding:NSUTF8StringEncoding];
+    char *buffer = calloc(utf8.length + 1, 1);
+    memcpy(buffer, utf8.bytes, utf8.length);
+
+    pmh_element **result = NULL;
+    pmh_markdown_to_elements(buffer, pmh_EXT_NONE, &result);
+
+    NSMutableArray<NSString *> *headings = [NSMutableArray array];
+    pmh_element_type type = (pmh_element_type)(pmh_H1 + level - 1);
+    for (pmh_element *e = result[type]; e != NULL; e = e->next) {
+        NSString *text = [markdown substringWithRange:
+                          NSMakeRange(e->pos, e->end - e->pos)];
+        [headings addObject:[text stringByTrimmingCharactersInSet:
+                             NSCharacterSet.newlineCharacterSet]];
+    }
+    pmh_free_elements(result);
+    free(buffer);
+    return headings;
+}
+
+- (void)testATXHeadingWithSpaceIsHighlighted
+{
+    NSArray *h1 = [self headingsAtLevel:1 inMarkdown:@"# Title\n"];
+    XCTAssertEqualObjects(h1, @[@"# Title"]);
+    NSArray *h3 = [self headingsAtLevel:3 inMarkdown:@"### Three\n"];
+    XCTAssertEqualObjects(h3, @[@"### Three"]);
+}
+
+- (void)testATXHeadingWithTabIsHighlighted
+{
+    NSArray *h1 = [self headingsAtLevel:1 inMarkdown:@"#\tTitle\n"];
+    XCTAssertEqualObjects(h1, @[@"#\tTitle"]);
+}
+
+// A '#' that runs straight into text (an issue number or hashtag) is not an
+// ATX heading, matching CommonMark. This covers the editor highlighter only.
+- (void)testHashFollowedByTextIsNotAHeading
+{
+    NSArray *issueNumber =
+        [self headingsAtLevel:1 inMarkdown:@"#198 fixed in this release\n"];
+    XCTAssertEqual(issueNumber.count, 0U);
+    NSArray *hashtag = [self headingsAtLevel:1 inMarkdown:@"#hashtag\n"];
+    XCTAssertEqual(hashtag.count, 0U);
+}
+
+// A wrapped paragraph line that begins with an issue number stays part of the
+// paragraph instead of ending it with a heading.
+- (void)testWrappedLineStartingWithIssueNumberIsNotAHeading
+{
+    NSString *markdown = @"This was reported in\n#198 and fixed later\n";
+    XCTAssertEqual([self headingsAtLevel:1 inMarkdown:markdown].count, 0U);
+}
+
+- (void)testRealHeadingAfterIssueNumberLineIsStillHighlighted
+{
+    NSString *markdown = @"#198 notes\n\n# Real\n";
+    NSArray *h1 = [self headingsAtLevel:1 inMarkdown:markdown];
+    XCTAssertEqualObjects(h1, @[@"# Real"]);
+}
+
+- (void)testSevenHashesIsNotAHeading
+{
+    for (int level = 1; level <= 6; level++) {
+        NSArray *found = [self headingsAtLevel:level
+                                    inMarkdown:@"####### seven\n"];
+        XCTAssertEqual(found.count, 0U, @"Level %d", level);
+    }
 }
 
 @end

@@ -1,6 +1,6 @@
-<h1>Task List Tests</h1>
+<h1 id="task-list-tests">Task List Tests</h1>
 
-<h2>Basic Task Lists</h2>
+<h2 id="basic-task-lists">Basic Task Lists</h2>
 
 <ul>
 <li class="task-list-item"><input type="checkbox" data-checkbox-index="0"> Unchecked task
@@ -9,70 +9,91 @@
 </li>
 <li class="task-list-item"><input type="checkbox" data-checkbox-index="2"> Another unchecked task
 </li>
-<li>[X] Checked with capital X</li>
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="3"> Checked with capital X
+</li>
 </ul>
 
-<h2>Nested Task Lists</h2>
+<h2 id="nested-task-lists">Nested Task Lists</h2>
 
 <ul>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="6"> Parent task
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="7"> Parent task
 
 <ul>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="3"> Completed subtask
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="4"> Completed subtask
 </li>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="4"> Incomplete subtask
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="5"> Incomplete subtask
 </li>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="5"> Another completed subtask
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="6"> Another completed subtask
 </li>
 </ul>
 </li>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="7"> Completed parent
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="8"> Completed parent
 </li>
 </ul>
 
-<h2>Mixed with Regular Lists</h2>
+<h2 id="mixed-with-regular-lists">Mixed with Regular Lists</h2>
 
 <ul>
 <li>Regular list item</li>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="8"> Task item
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="9"> Task item
 </li>
 <li>Another regular item</li>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="9"> Completed task
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="10"> Completed task
 </li>
 <li>Final regular item</li>
 </ul>
 
-<h2>Tasks with Inline Formatting</h2>
+<h2 id="tasks-with-inline-formatting">Tasks with Inline Formatting</h2>
 
 <ul>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="10"> Task with <strong>bold text</strong>
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="11"> Task with <strong>bold text</strong>
 </li>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="11"> Task with <em>italic text</em>
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="12"> Task with <em>italic text</em>
 </li>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="12"> Task with <code>code</code>
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="13"> Task with <code>code</code>
 </li>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="13"> Task with <a href="https://example.com">link</a>
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="14"> Task with <a href="https://example.com">link</a>
 </li>
 </ul>
 
-<h2>Numbered Task Lists</h2>
+<h2 id="numbered-task-lists">Numbered Task Lists</h2>
 
 <ol>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="14"> First task
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="15"> First task
 </li>
-<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="15"> Second task (completed)
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="16"> Second task (completed)
 </li>
-<li class="task-list-item"><input type="checkbox" data-checkbox-index="16"> Third task
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="17"> Third task
 </li>
 </ol>
 
-<h2>Edge Cases</h2>
+<h2 id="indeterminate-tasks">Indeterminate Tasks</h2>
+
+<ul>
+<li class="task-list-item"><input type="checkbox" data-checkbox-state="indeterminate" data-checkbox-index="18"> Partly done
+</li>
+<li class="task-list-item"><input type="checkbox" data-checkbox-index="20"> Open task
+
+<ul>
+<li class="task-list-item"><input type="checkbox" data-checkbox-state="indeterminate" data-checkbox-index="19"> Partly done subtask
+</li>
+</ul>
+</li>
+<li class="task-list-item"><input type="checkbox" checked data-checkbox-index="21"> Done task
+</li>
+</ul>
+
+<h2 id="edge-cases">Edge Cases</h2>
 
 <ul>
 <li>[] Invalid (no space)</li>
-<li class="task-list-item"><p><input type="checkbox" data-checkbox-index="17"> Valid unchecked
+<li class="task-list-item"><p><input type="checkbox" data-checkbox-index="22"> Valid unchecked
 -[ ] Invalid (no space after dash)</p>
 </li>
 <li><p>[x ] Invalid (space before X)</p></li>
 <li><p>[ x] Invalid (space after bracket)</p></li>
+<li class="task-list-item"><p><input type="checkbox" data-checkbox-state="indeterminate" data-checkbox-index="23"> Valid indeterminate</p>
+</li>
+<li><p>[- ] Invalid (space after dash)</p></li>
+<li><p>[--] Invalid (two dashes)</p></li>
 </ul>

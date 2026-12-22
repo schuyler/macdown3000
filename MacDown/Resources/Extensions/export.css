@@ -23,10 +23,98 @@ li {
     overflow-wrap: break-word;
 }
 
-/* Table cells - handle long content in tables */
+/* Table cells - wrap truly unbreakable strings (e.g. URLs); natural column width otherwise */
 td, th {
-    word-break: break-word;
     overflow-wrap: break-word;
+}
+
+/* Table headers - keep short labels such as "v1-A" on one line */
+th {
+    white-space: nowrap;
+    word-break: normal;
+    overflow-wrap: normal;
+}
+
+/* Wide tables - cap every theme's tables at the pane width. Cells wrap to fit;
+ * content that cannot wrap, such as a long unbroken token, scrolls inside the
+ * table instead of widening the page (Issues #432, #682).
+ *
+ * Scoped to screen media on purpose: this stylesheet is also present when the
+ * preview is printed to PDF, where WebKit switches to print media. A scroll
+ * container would clip wide tables on paper instead of scrolling them, so PDF
+ * table layout is left entirely to print.css.
+ *
+ * The non-default themes declare bare `table { ... }` rules with no overflow
+ * handling. Those have the SAME specificity as this rule, so it wins purely
+ * because export.css is appended LAST in the cascade (see MPRenderer.m) -- keep
+ * export.css last or this tie-break breaks. The default GitHub-2020.css theme
+ * is intentionally left alone: its `body table` rule has higher specificity and
+ * retains the behavior from PR #440. `max-width: 100%` keeps the scrollbar on
+ * the table itself rather than relying on document-level horizontal scrolling. */
+@media screen {
+    table {
+        display: block;
+        width: max-content;
+        max-width: 100%;
+        overflow-x: auto;
+    }
+
+    /* A table with a dragged column (table-resize.js, preview only). The
+     * script sets a pixel width on every <col> and the table's width to their
+     * sum, so fixed layout gives each column exactly its width, narrower than
+     * its content included. Undragged tables never carry this class and keep
+     * the rule above. */
+    .macdown-table-sized {
+        display: table;
+        table-layout: fixed;
+        max-width: none;
+    }
+
+    .macdown-table-sized th {
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+}
+
+/* Printed, a dragged table drops the script's inline pixel widths and lays
+ * out like an undragged one. :where() keeps this rule's specificity at zero
+ * so print.css's `table:has(code)` width still wins. */
+@media print {
+    :where(.macdown-table-sized),
+    :where(.macdown-table-sized) col {
+        width: auto !important;
+    }
+}
+
+.macdown-table-resizable {
+    position: relative;
+    padding-right: 14px;
+}
+
+.macdown-table-resize-handle {
+    bottom: 0;
+    cursor: col-resize;
+    position: absolute;
+    right: -4px;
+    top: 0;
+    width: 8px;
+    z-index: 2;
+}
+
+.macdown-table-resize-handle::after {
+    background: currentColor;
+    bottom: 4px;
+    content: "";
+    opacity: 0.25;
+    position: absolute;
+    right: 3px;
+    top: 4px;
+    width: 1px;
+}
+
+.macdown-table-resize-handle:hover::after,
+.macdown-table-resizing .macdown-table-resize-handle::after {
+    opacity: 0.7;
 }
 
 /* Blockquotes - ensure quoted content wraps */

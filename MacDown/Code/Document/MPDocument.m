@@ -8,6 +8,7 @@
 
 #import "MPDocument.h"
 #import <WebKit/WebKit.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <JJPluralForm/JJPluralForm.h>
 #import <hoedown/html.h>
 #import "hoedown_html_patch.h"
@@ -34,12 +35,78 @@
 #import "MPResourceWatcherSet.h"
 #import "MPHTMLResourceURLs.h"
 #import "MPURLSecurityPolicy.h"
+#import "MPFolderSidebarViewController.h"
+#import "MPSidebarSplitView.h"
+#import "MPSidebarSyncCoordinator.h"
 #import <JavaScriptCore/JavaScriptCore.h>
+// Issue #504: PDF export post-processing (clickable internal anchor links).
+#import <PDFKit/PDFKit.h>
+#import "MPPDFAnchorInjector.h"
+
+// Compare original bytes, before CRLF normalization, without retaining a second
+// copy of the document. Chunking avoids truncating NSData.length to CC_LONG.
+static NSData *MPDocumentContentFingerprint(NSData *data)
+{
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    const unsigned char *bytes = data.bytes;
+    NSUInteger offset = 0;
+    while (offset < data.length) {
+        CC_LONG count = (CC_LONG)MIN(data.length - offset, (NSUInteger)(1024 * 1024));
+        CC_SHA256_Update(&context, bytes + offset, count);
+        offset += count;
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    return [NSData dataWithBytes:digest length:sizeof(digest)];
+}
 
 static NSString * const kMPDefaultAutosaveName = @"Untitled";
 static NSString * const kMPAppleInterfaceThemeChangedNotification =
     @"AppleInterfaceThemeChangedNotification";
 
+// Issue #543: Window over which vnode write notifications for the document's
+// own file are collapsed into a single reload decision. External editors
+// commonly write a file in several chunks, and each write arrives separately.
+static const NSTimeInterval kMPExternalChangeCoalesceInterval = 0.25;
+
+// Issue #504: Reads the anchor-link model from the rendered preview DOM for
+// PDF export post-processing. An IIFE evaluated via the same
+// evaluateScript: bridge already proven by -updateHeaderLocations
+// (Issue #436, see :2908 nearby). Enumerates internal fragment links
+// (`a[href^="#"]`) and headings with an id (`h1[id]`..`h6[id]`) in document
+// order (querySelectorAll is document-ordered), collapsing whitespace and
+// skipping anything with an empty fragment or empty visible text. Returns a
+// JS object (read back via JSValue subscripting — never a JSON string):
+// {links:[{linkText,targetSlug}], headings:[{slug,headingText}]}.
+static NSString * const kMPAnchorModelJS = @"(function() {"
+    "  function normalize(el) {"
+    "    return (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+    "  }"
+    "  var links = [];"
+    "  var anchors = document.querySelectorAll('a[href^=\"#\"]');"
+    "  for (var i = 0; i < anchors.length; i++) {"
+    "    var a = anchors[i];"
+    "    var href = a.getAttribute('href') || '';"
+    "    var slug = href.slice(1);"
+    "    var text = normalize(a);"
+    "    if (!slug || !text) continue;"
+    "    links.push({ linkText: text, targetSlug: slug });"
+    "  }"
+    "  var headings = [];"
+    "  var heads = document.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]');"
+    "  for (var j = 0; j < heads.length; j++) {"
+    "    var h = heads[j];"
+    "    var slug2 = h.getAttribute('id') || '';"
+    "    var text2 = normalize(h);"
+    "    if (!slug2 || !text2) continue;"
+    "    headings.push({ slug: slug2, headingText: text2 });"
+    "  }"
+    "  return { links: links, headings: headings };"
+    "})();";
+
+static const CGFloat kMPMinZoom = 0.5;
+static const CGFloat kMPMaxZoom = 3.0;
 
 NS_INLINE NSString *MPEditorPreferenceKeyWithValueKey(NSString *key)
 {
@@ -48,6 +115,46 @@ NS_INLINE NSString *MPEditorPreferenceKeyWithValueKey(NSString *key)
     NSString *first = [[key substringToIndex:1] uppercaseString];
     NSString *rest = [key substringFromIndex:1];
     return [NSString stringWithFormat:@"editor%@%@", first, rest];
+}
+
+NS_INLINE NSString *MPPreviewResourceHTML(NSString *html)
+{
+    if (!html.length)
+        return nil;
+
+    NSRange start = [html rangeOfString:@"<head>"];
+    if (start.location == NSNotFound)
+        return nil;
+
+    NSRange searchRange = NSMakeRange(NSMaxRange(start),
+                                      html.length - NSMaxRange(start));
+    NSRange end = [html rangeOfString:@"</head>"
+                              options:0
+                                range:searchRange];
+    if (end.location == NSNotFound)
+        return nil;
+
+    NSMutableString *resources = [[html substringWithRange:NSMakeRange(
+        start.location, NSMaxRange(end) - start.location)] mutableCopy];
+
+    // The default template places linked and embedded scripts at the end of
+    // <body>, so the head alone is not a complete resource signature.
+    static NSRegularExpression *scriptRegex = nil;
+    static dispatch_once_t token;
+    dispatch_once(&token, ^{
+        scriptRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"<script\\b[^>]*>.*?</script>"
+                    options:(NSRegularExpressionCaseInsensitive |
+                             NSRegularExpressionDotMatchesLineSeparators)
+                      error:NULL];
+    });
+    NSRange fullRange = NSMakeRange(0, html.length);
+    for (NSTextCheckingResult *match in
+         [scriptRegex matchesInString:html options:0 range:fullRange])
+    {
+        [resources appendString:[html substringWithRange:match.range]];
+    }
+    return resources;
 }
 
 NS_INLINE NSDictionary *MPEditorKeysToObserve()
@@ -80,11 +187,27 @@ NS_INLINE NSSet *MPEditorPreferencesToObserve()
             @"editorOnRight", @"editorStyleName", @"editorShowWordCount",
             @"appearanceThemesFollowSystem", @"editorLightStyleName",
             @"editorDarkStyleName",
-            @"editorScrollsPastEnd",
-            @"htmlMathJax", @"htmlMathJaxInlineDollar", nil
+            @"editorScrollsPastEnd", @"editorShowsInvisibleCharacters",
+            @"htmlMathJax", @"htmlMathJaxInlineDollar",
+            @"documentZoomLevel", nil
         ];
     });
     return keys;
+}
+
+/**
+ * Ordered list of document zoom multipliers used by ⌘+/⌘- and the
+ * toolbar dropdown. Kept as a single source of truth so the popup and the
+ * snap-step helper cannot drift apart.
+ */
+NS_INLINE NSArray<NSNumber *> *MPDocumentZoomLevels()
+{
+    static NSArray *levels = nil;
+    static dispatch_once_t token;
+    dispatch_once(&token, ^{
+        levels = @[@0.5, @0.75, @0.9, @1.0, @1.1, @1.25, @1.5, @2.0, @3.0];
+    });
+    return levels;
 }
 
 NS_INLINE NSString *MPRectStringForAutosaveName(NSString *name)
@@ -167,6 +290,10 @@ NS_INLINE NSColor *MPGetWebViewBackgroundColor(WebView *webview)
         flags |= HOEDOWN_EXT_MATH;
     if (self.htmlMathJaxInlineDollar)
         flags |= HOEDOWN_EXT_MATH_EXPLICIT;
+
+    // An ATX heading needs a space after its hashes, so "#198" and
+    // "#hashtag" stay text instead of becoming headings.
+    flags |= HOEDOWN_EXT_SPACE_HEADERS;
     return flags;
 }
 
@@ -181,6 +308,8 @@ NS_INLINE NSColor *MPGetWebViewBackgroundColor(WebView *webview)
         flags |= HOEDOWN_HTML_HARD_WRAP;
     if (self.htmlCodeBlockAccessory == MPCodeBlockAccessoryCustom)
         flags |= HOEDOWN_HTML_BLOCKCODE_INFORMATION;
+    if (self.htmlHideHorizontalRules)
+        flags |= HOEDOWN_HTML_HIDE_HORIZONTAL_RULES;
     return flags;
 }
 @end
@@ -191,7 +320,8 @@ NS_INLINE NSColor *MPGetWebViewBackgroundColor(WebView *webview)
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101100
      WebEditingDelegate, WebFrameLoadDelegate, WebPolicyDelegate, WebResourceLoadDelegate, WebUIDelegate,
 #endif
-     MPAutosaving, MPRendererDataSource, MPRendererDelegate, MPResourceWatcherSetDelegate>
+     MPAutosaving, MPRendererDataSource, MPRendererDelegate, MPResourceWatcherSetDelegate,
+     MPFolderSidebarDelegate>
 
 typedef NS_ENUM(NSUInteger, MPWordCountType) {
     MPWordCountTypeWord,
@@ -207,10 +337,41 @@ typedef NS_ENUM(NSUInteger, MPScrollOwner) {
     MPScrollOwnerNeither = 2,  // Quiescent; sync in either direction is valid
 };
 
+// Issue #436: Reference-point kind tag. The editor (regex over markdown) and the
+// preview (DOM query in updateHeaderLocations.js) detect reference points by
+// independent mechanisms that can disagree mid-document. Tagging each point with its
+// kind lets validateHeaderLocationAlignment align the two sequences instead of blindly
+// assuming they correspond 1:1 by index. Header values equal the header level, matching
+// the kind codes emitted by updateHeaderLocations.js.
+//
+// Density fix (long header-sparse sections drift out of sync): paragraphs and list
+// items are also tracked as reference points, so no span between two reference points
+// is ever very long, bounding the linear-interpolation error between them.
+typedef NS_ENUM(NSInteger, MPReferenceKind) {
+    MPReferenceKindImage     = 0,
+    MPReferenceKindH1        = 1,
+    MPReferenceKindH2        = 2,
+    MPReferenceKindH3        = 3,
+    MPReferenceKindH4        = 4,
+    MPReferenceKindH5        = 5,
+    MPReferenceKindH6        = 6,
+    MPReferenceKindParagraph = 7,
+    MPReferenceKindListItem  = 8,
+};
+
 @property (weak) IBOutlet NSToolbar *toolbar;
 @property (weak) IBOutlet MPDocumentSplitView *splitView;
 @property (weak) IBOutlet NSView *editorContainer;
-@property (unsafe_unretained) IBOutlet MPEditorView *editor;
+// unsafe_unretained here (unlike every sibling IBOutlet above, all `weak`)
+// dates back to the original 2014 project setup, predating this codebase's
+// adoption of `weak` IBOutlets, and was never updated. A raw, non-zeroing
+// pointer means that if the underlying MPEditorView is ever deallocated
+// and recreated (e.g. during window/layout churn), `editor` keeps pointing
+// at freed memory -- any later message to it (toggleForMarkupPrefix:suffix:,
+// .selectedRange, .string, ...) is then a dangling-pointer access, i.e.
+// EXC_BAD_ACCESS. `weak` makes the pointer nil itself out instead of
+// dangling, turning a crash into a safe no-op.
+@property (weak) IBOutlet MPEditorView *editor;
 @property (weak) IBOutlet NSLayoutConstraint *editorPaddingBottom;
 @property (weak) IBOutlet WebView *preview;
 @property (weak) IBOutlet NSPopUpButton *wordCountWidget;
@@ -220,12 +381,24 @@ typedef NS_ENUM(NSUInteger, MPScrollOwner) {
 @property (strong) MPRenderer *renderer;
 @property CGFloat previousSplitRatio;
 @property CGFloat lastNonCollapsedRatio;
+// Issue #649: whether the preview was visible at the last split-view resize,
+// so a divider drag that brings a collapsed preview back can re-render it.
+@property BOOL previewVisibleAtLastResize;
 @property BOOL manualRender;
 @property BOOL printing;
+// Issue #504: Single-slot stash so the shared print-completion callback
+// (-document:didPrint:context:) knows whether this completion was a
+// save-to-PDF export (-exportPdf:) and, if so, which file to post-process
+// with clickable internal anchor links. Mirrors the `printing` BOOL
+// stash/clear convention above: set right before printing is dispatched,
+// always cleared once the callback fires.
+@property (strong) NSURL *pdfExportURL;
 @property BOOL isPreviewReady;
+@property BOOL documentClosed;
+@property NSUInteger fileWatchGeneration;
+@property NSUInteger saveGeneration;
 @property (strong) NSURL *currentBaseUrl;
-@property (copy) NSString *currentStyleName;
-@property (copy) NSString *currentHighlightingThemeName;
+@property (copy) NSString *currentPreviewResourceHTML;
 @property CGFloat lastPreviewScrollTop;
 @property (nonatomic, readonly) BOOL needsHtml;
 @property (nonatomic) NSUInteger totalWords;
@@ -239,12 +412,50 @@ typedef NS_ENUM(NSUInteger, MPScrollOwner) {
 @property (nonatomic) BOOL renderToWebPending;
 @property (strong) NSArray<NSNumber *> *webViewHeaderLocations;
 @property (strong) NSArray<NSNumber *> *editorHeaderLocations;
+// Issue #436: Kind tags running parallel to the *HeaderLocations arrays. Kept private;
+// the public Y-coordinate arrays stay NSNumber arrays so existing consumers are unaffected.
+@property (strong) NSArray<NSNumber *> *webViewHeaderTypes;
+@property (strong) NSArray<NSNumber *> *editorHeaderTypes;
 @property (nonatomic) MPScrollOwner scrollOwner;  // Issue #342: Scroll ownership model
+// Issue #441: Last observed value of editorSyncScrolling, used purely for edge
+// detection in userDefaultsDidChange: so we can settle/re-sync the panes the
+// moment the user toggles Sync Panes mid-session. Never used for gating — gating
+// always reads self.preferences.editorSyncScrolling live.
+@property (nonatomic) BOOL lastKnownSyncScrolling;
 @property (nonatomic) NSTimeInterval lastWordCountUpdate;  // Issue #294: Throttle timestamp
+@property (nonatomic) BOOL showingSelectionCount;  // Issue #452: Widget showing selection counts
 
 // Issue #290: File watching for auto-reload
 @property (strong) MPFileWatcher *fileWatcher;
 @property (nonatomic) BOOL isSelfSaving;
+@property (copy) NSData *diskContentFingerprint;
+@property (copy) NSData *pendingDiskFingerprint;
+@property BOOL collectingDiskFingerprint;
+
+// Issue #543: State for collapsing bursts of external-change notifications.
+// externalChangeCoalescePending is set while a debounced decision is in flight;
+// externalChangePromptVisible is set while the keep/discard sheet is on screen,
+// so later notifications are dropped rather than queued behind it. The interval
+// and the presenter are injection seams, so tests can exercise this without
+// real timing or a real modal session.
+@property (nonatomic) BOOL externalChangeCoalescePending;
+@property (nonatomic) BOOL externalChangePromptVisible;
+@property (nonatomic) NSTimeInterval externalChangeCoalesceInterval;
+@property (nonatomic, copy) void (^externalChangePromptPresenter)(void (^)(BOOL));
+// Tests substitute this to observe the reload-failure explanation without
+// presenting a sheet.
+@property (nonatomic, copy) void (^externalChangeReloadFailurePresenter)(NSError *explanation);
+
+// Issue #543: The scroll restore in -reloadFromLoadedString is deferred to a
+// later main-queue turn, so a second reload can start before the first's
+// restore runs. This generation counter lets a superseded restore no-op rather
+// than snap the viewport back to a stale rect, mirroring mathJaxRenderGeneration.
+@property (nonatomic) NSUInteger externalReloadScrollGeneration;
+
+// Issue #371: Injection seam so tests can simulate a non-local save
+// destination without a real network mount. Defaults to
+// +[MPFileWatcher pathIsOnLocalVolume:].
+@property (nonatomic, copy) BOOL (^volumeLocalityChecker)(NSString *path);
 
 // Issue #320: Block-based observer token for main-thread-safe defaults notification
 @property (strong) id userDefaultsObserverToken;
@@ -252,18 +463,46 @@ typedef NS_ENUM(NSUInteger, MPScrollOwner) {
 // Issue #110: Watch local resources for cache-busting
 @property (strong) MPResourceWatcherSet *resourceWatcherSet;
 
+// Folder-workspace sidebar support
+@property (nonatomic, strong) MPFolderSidebarViewController *sidebarController;
+@property (nonatomic, strong) MPSidebarSplitView *outerSplitView;
+
 // Completion handlers for deferred operations when preview is hidden (issue #16)
 @property (strong) NSMutableArray<void (^)(void)> *renderCompletionHandlers;
 
 // Store file content in initializer until nib is loaded.
 @property (copy) NSString *loadedString;
 
+@property CGFloat zoomMultiplier;
+
 - (void)scaleWebview;
 - (void)syncScrollers;
+- (void)syncScrollersToCursor;
 - (void)syncScrollersReverse;
 - (void)updateHeaderLocations;
 - (void)validateHeaderLocationAlignment;
+// Issue #436: Pure helpers — no view/DOM dependencies, so they are unit-testable headless.
++ (NSArray<NSNumber *> *)editorReferenceKindsForMarkdown:(NSString *)markdown
+                                          outLineNumbers:(NSArray<NSNumber *> **)outLineNumbers;
+// Pure geometry helper for -syncScrollersToCursor — see its declaration further
+// down for full documentation. Declared here too so unit tests (via a category)
+// can call it directly with concrete numbers.
++ (CGFloat)previewYForCursorY:(CGFloat)cursorDocumentY
+           editorContentHeight:(CGFloat)editorContentHeight
+           editorVisibleHeight:(CGFloat)editorVisibleHeight
+           editorScrollOffsetY:(CGFloat)editorScrollOffsetY
+          previewContentHeight:(CGFloat)previewContentHeight
+          previewVisibleHeight:(CGFloat)previewVisibleHeight
+        editorHeaderLocations:(NSArray<NSNumber *> *)editorHeaderLocations
+       webViewHeaderLocations:(NSArray<NSNumber *> *)webViewHeaderLocations;
++ (void)alignEditorYs:(NSArray<NSNumber *> *)editorYs
+          editorTypes:(NSArray<NSNumber *> *)editorTypes
+            previewYs:(NSArray<NSNumber *> *)previewYs
+         previewTypes:(NSArray<NSNumber *> *)previewTypes
+      alignedEditorYs:(NSArray<NSNumber *> **)outEditorYs
+     alignedPreviewYs:(NSArray<NSNumber *> **)outPreviewYs;
 - (void)invokeRenderCompletionHandlers;
+- (void)invokeRenderCompletionHandlersAfterTypesetting;
 - (void)willStartPreviewLiveScroll:(NSNotification *)notification;
 - (void)didEndPreviewLiveScroll:(NSNotification *)notification;
 // Commit 6 (gaps 1+3): layout-change sync
@@ -271,8 +510,23 @@ typedef NS_ENUM(NSUInteger, MPScrollOwner) {
 - (void)windowDidEndLiveResize:(NSNotification *)notification;
 - (void)windowDidChangeFullScreen:(NSNotification *)notification;
 - (void)applyEditorStartInPreviewModePreference;
+// Issue #441: Settle / re-sync the panes when Sync Panes is toggled mid-session.
+- (void)handleSyncScrollingEnabled;
+- (void)handleSyncScrollingDisabled;
+// Preview zoom helpers
+- (void)applyPreviewZoom;
+- (void)stepDocumentZoomDirection:(NSInteger)direction;
+// Fix #4: Extracted from -windowControllerDidLoadNib:/-close so a headless
+// test can register/unregister the shared-preference (zoom) KVO observer
+// without needing a loaded nib.
+- (void)registerSharedPreferenceObservers;
+- (void)unregisterSharedPreferenceObservers;
 // Commit 8 (gap 9): MathJax generation counter accessor (used by tests via category)
 - (NSUInteger)mathJaxRenderGeneration;
+// Issue #504: PDF export post-processing (clickable internal anchor links).
+- (BOOL)readAnchorLinks:(NSArray<MPPDFAnchorLink *> **)outLinks
+               headings:(NSArray<MPPDFAnchorHeading *> **)outHeadings;
+- (void)postProcessExportedPDFAtURL:(NSURL *)url;
 
 @end
 
@@ -331,15 +585,119 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         // This closes the stuck-ownership gap on the full-reload path: if reloadFromLoadedString
         // set ownership to Editor, this handler restores quiescent state after rendering
         // completes, allowing forward sync to resume on the next user-initiated scroll.
-        // Placed before invokeRenderCompletionHandlers so completion handlers see reset state.
         strongObj.scrollOwner = MPScrollOwnerNeither;
-
-        // Issue #16: Invoke deferred operation handlers after render completes
-        // (This is called for MathJax rendering completion path)
-        [strongObj invokeRenderCompletionHandlers];
     };
 }
 
+/**
+ * Issue #436: Scans a single line for a fenced-code-block marker (a run of 3+ backticks or
+ * tildes, allowing 0-3 leading spaces). Returns YES and reports the marker character, its
+ * length, and whether any non-whitespace follows the run. A backtick run whose info string
+ * contains a backtick is not a valid fence marker (per CommonMark), so it returns NO.
+ * The caller decides whether the marker opens or closes a fence.
+ */
+static BOOL MPScanFenceMarker(NSString *line, unichar *outChar, NSUInteger *outLength,
+                              BOOL *outHasTrailingContent)
+{
+    NSUInteger length = line.length;
+    NSUInteger i = 0;
+    NSUInteger leadingSpaces = 0;
+    while (i < length && [line characterAtIndex:i] == ' ') { i++; leadingSpaces++; }
+    if (leadingSpaces > 3 || i >= length)
+        return NO;  // 4+ leading spaces is indented code, not a fence.
+
+    unichar marker = [line characterAtIndex:i];
+    if (marker != '`' && marker != '~')
+        return NO;
+
+    NSUInteger runStart = i;
+    while (i < length && [line characterAtIndex:i] == marker) i++;
+    NSUInteger runLength = i - runStart;
+    if (runLength < 3)
+        return NO;
+
+    BOOL hasTrailing = NO;
+    BOOL hasBacktickAfter = NO;
+    for (NSUInteger j = i; j < length; j++) {
+        unichar c = [line characterAtIndex:j];
+        if (c != ' ' && c != '\t') hasTrailing = YES;
+        if (c == '`') hasBacktickAfter = YES;
+    }
+    // A backtick fence's info string may not contain backticks.
+    if (marker == '`' && hasBacktickAfter)
+        return NO;
+
+    if (outChar) *outChar = marker;
+    if (outLength) *outLength = runLength;
+    if (outHasTrailingContent) *outHasTrailingContent = hasTrailing;
+    return YES;
+}
+
+
+// Hirschberg reconstruction keeps exact LCS anchors without a quadratic matrix.
+// The two score rows are reused after each split, including by recursive calls.
+static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
+                                 const uint8_t *preview, NSRange pr,
+                                 NSUInteger *forward, NSUInteger *reverse,
+                                 NSArray *editorYs, NSArray *previewYs,
+                                 NSMutableArray *alignedEditor, NSMutableArray *alignedPreview)
+{
+    while (er.length && pr.length && editor[er.location] == preview[pr.location]) {
+        [alignedEditor addObject:editorYs[er.location++]];
+        [alignedPreview addObject:previewYs[pr.location++]];
+        er.length--; pr.length--;
+    }
+    NSUInteger suffix = 0;
+    while (suffix < er.length && suffix < pr.length &&
+           editor[NSMaxRange(er) - suffix - 1] == preview[NSMaxRange(pr) - suffix - 1]) suffix++;
+    er.length -= suffix; pr.length -= suffix;
+    if (er.length == 1) {
+        for (NSUInteger j = pr.location; j < NSMaxRange(pr); j++) {
+            if (editor[er.location] == preview[j]) {
+                [alignedEditor addObject:editorYs[er.location]];
+                [alignedPreview addObject:previewYs[j]];
+                break;
+            }
+        }
+    } else if (er.length && pr.length) {
+        NSUInteger leftLength = er.length / 2;
+        memset(forward, 0, (pr.length + 1) * sizeof(NSUInteger));
+        memset(reverse, 0, (pr.length + 1) * sizeof(NSUInteger));
+        for (NSUInteger i = 0; i < leftLength; i++) {
+            NSUInteger diagonal = 0;
+            for (NSUInteger j = 1; j <= pr.length; j++) {
+                NSUInteger previous = forward[j];
+                forward[j] = editor[er.location + i] == preview[pr.location + j - 1] ?
+                    diagonal + 1 : MAX(forward[j], forward[j - 1]);
+                diagonal = previous;
+            }
+        }
+        for (NSUInteger i = NSMaxRange(er); i > er.location + leftLength; i--) {
+            NSUInteger diagonal = 0;
+            for (NSUInteger j = 1; j <= pr.length; j++) {
+                NSUInteger previous = reverse[j];
+                reverse[j] = editor[i - 1] == preview[NSMaxRange(pr) - j] ?
+                    diagonal + 1 : MAX(reverse[j], reverse[j - 1]);
+                diagonal = previous;
+            }
+        }
+        NSUInteger split = 0, best = 0;
+        for (NSUInteger j = 0; j <= pr.length; j++) {
+            NSUInteger score = forward[j] + reverse[pr.length - j];
+            if (score > best) { best = score; split = j; }
+        }
+        MPAlignReferenceRange(editor, NSMakeRange(er.location, leftLength),
+            preview, NSMakeRange(pr.location, split), forward, reverse,
+            editorYs, previewYs, alignedEditor, alignedPreview);
+        MPAlignReferenceRange(editor, NSMakeRange(er.location + leftLength, er.length - leftLength),
+            preview, NSMakeRange(pr.location + split, pr.length - split), forward, reverse,
+            editorYs, previewYs, alignedEditor, alignedPreview);
+    }
+    for (NSUInteger k = 0; k < suffix; k++) {
+        [alignedEditor addObject:editorYs[NSMaxRange(er) + k]];
+        [alignedPreview addObject:previewYs[NSMaxRange(pr) + k]];
+    }
+}
 
 @implementation MPDocument
 
@@ -352,12 +710,38 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (NSString *)markdown
 {
-    return self.editor.string;
+    // Issue #586: text read before the editor exists (a reopened untitled
+    // draft, for example) waits in loadedString until the block queued in
+    // -windowControllerDidLoadNib: applies it, which clears loadedString.
+    return self.loadedString ?: self.editor.string;
 }
 
 - (void)setMarkdown:(NSString *)markdown
 {
-    self.editor.string = markdown;
+    MPEditorView *editor = self.editor;
+    if (!editor) {
+        // Initial/background content remains available until the nib loads.
+        self.loadedString = markdown;
+        return;
+    }
+    NSString *content = markdown ?: @"";
+    NSString *previous = [editor.string copy];
+    if ([previous isEqualToString:content]) return;
+
+    NSUndoManager *undo = self.undoManager;
+    BOOL registersUndo = undo.isUndoRegistrationEnabled;
+    BOOL startsGroup = registersUndo && !undo.isUndoing && !undo.isRedoing;
+    if (startsGroup) [undo beginUndoGrouping];
+    if (registersUndo) [[undo prepareWithInvocationTarget:self] setMarkdown:previous];
+    // A scripting property is literal content, so bypass the interactive
+    // shouldChangeText delegate's matching-character autocompletion.
+    editor.string = content;
+    self.loadedString = nil;
+    [editor didChangeText];
+    // NSDocument tracks registered groups and undo/redo itself. Incrementing
+    // here as well would leave the document dirty after undo to its baseline.
+    if (!registersUndo) [self updateChangeCount:NSChangeDone];
+    if (startsGroup) [undo endUndoGrouping];
 }
 
 - (NSString *)html
@@ -370,14 +754,27 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     return self.windowForSheet.toolbar.visible;
 }
 
+// Issue #649: NSSplitView collapses a subview by hiding it and keeping its
+// frame, so a pane is visible only if it is not hidden, not collapsed, and at
+// least a point wide.
+- (BOOL)isSplitPaneVisible:(NSView *)pane
+{
+    if (pane.hidden)
+        return NO;
+    NSSplitView *splitView = self.splitView;
+    if (pane.superview == splitView && [splitView isSubviewCollapsed:pane])
+        return NO;
+    return pane.frame.size.width >= 1.0;
+}
+
 - (BOOL)previewVisible
 {
-    return (self.preview.frame.size.width != 0.0);
+    return [self isSplitPaneVisible:self.preview];
 }
 
 - (BOOL)editorVisible
 {
-    return (self.editorContainer.frame.size.width != 0.0);
+    return [self isSplitPaneVisible:self.editorContainer];
 }
 
 - (BOOL)needsHtml
@@ -387,35 +784,61 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     return (self.previewVisible || self.preferences.editorShowWordCount);
 }
 
+// Issue #452: Build a localized, pluralized count title. The `selected` flag
+// chooses the "… selected" variant of each key.
+- (NSString *)wordCountTitleForKey:(NSString *)key number:(NSUInteger)value
+{
+    NSInteger rule = kJJPluralFormRule.integerValue;
+    return [JJPluralForm pluralStringForNumber:value
+                               withPluralForms:NSLocalizedString(key, @"")
+                               usingPluralRule:rule localizeNumeral:NO];
+}
+
+- (void)applyWordsTitle:(NSUInteger)value selected:(BOOL)selected
+{
+    self.wordsMenuItem.title = [self wordCountTitleForKey:
+        (selected ? @"WORDS_SELECTED_PLURAL_STRING" : @"WORDS_PLURAL_STRING")
+                                                   number:value];
+}
+
+- (void)applyCharactersTitle:(NSUInteger)value selected:(BOOL)selected
+{
+    self.charMenuItem.title = [self wordCountTitleForKey:
+        (selected ? @"CHARACTERS_SELECTED_PLURAL_STRING"
+                  : @"CHARACTERS_PLURAL_STRING")
+                                                  number:value];
+}
+
+- (void)applyCharactersNoSpacesTitle:(NSUInteger)value selected:(BOOL)selected
+{
+    self.charNoSpacesMenuItem.title = [self wordCountTitleForKey:
+        (selected ? @"CHARACTERS_NO_SPACES_SELECTED_PLURAL_STRING"
+                  : @"CHARACTERS_NO_SPACES_PLURAL_STRING")
+                                                          number:value];
+}
+
+// Issue #452: Document-total setters always store the latest value, but only
+// write the menu titles when the widget isn't showing selection counts — this
+// keeps a throttled updateWordCount from clobbering the selection display.
 - (void)setTotalWords:(NSUInteger)value
 {
     _totalWords = value;
-    NSString *key = NSLocalizedString(@"WORDS_PLURAL_STRING", @"");
-    NSInteger rule = kJJPluralFormRule.integerValue;
-    self.wordsMenuItem.title =
-        [JJPluralForm pluralStringForNumber:value withPluralForms:key
-                            usingPluralRule:rule localizeNumeral:NO];
+    if (!self.showingSelectionCount)
+        [self applyWordsTitle:value selected:NO];
 }
 
 - (void)setTotalCharacters:(NSUInteger)value
 {
     _totalCharacters = value;
-    NSString *key = NSLocalizedString(@"CHARACTERS_PLURAL_STRING", @"");
-    NSInteger rule = kJJPluralFormRule.integerValue;
-    self.charMenuItem.title =
-        [JJPluralForm pluralStringForNumber:value withPluralForms:key
-                            usingPluralRule:rule localizeNumeral:NO];
+    if (!self.showingSelectionCount)
+        [self applyCharactersTitle:value selected:NO];
 }
 
 - (void)setTotalCharactersNoSpaces:(NSUInteger)value
 {
     _totalCharactersNoSpaces = value;
-    NSString *key = NSLocalizedString(@"CHARACTERS_NO_SPACES_PLURAL_STRING",
-                                      @"");
-    NSInteger rule = kJJPluralFormRule.integerValue;
-    self.charNoSpacesMenuItem.title =
-        [JJPluralForm pluralStringForNumber:value withPluralForms:key
-                            usingPluralRule:rule localizeNumeral:NO];
+    if (!self.showingSelectionCount)
+        [self applyCharactersNoSpacesTitle:value selected:NO];
 }
 
 - (void)setAutosaveName:(NSString *)autosaveName
@@ -431,7 +854,6 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     return _mathJaxRenderGeneration;
 }
 
-
 #pragma mark - Override
 
 - (instancetype)init
@@ -444,7 +866,20 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     _scrollOwner = MPScrollOwnerNeither;
     self.previousSplitRatio = -1.0;
     self.lastNonCollapsedRatio = -1.0;
-    
+    // Issue #441: Seed the cached Sync Panes value from the live preference so the
+    // first NSUserDefaultsDidChangeNotification (which fires for any default) is not
+    // misread as a transition.
+    _lastKnownSyncScrolling = [MPPreferences sharedInstance].editorSyncScrolling;
+
+    // Issue #371: Default locality checker; tests may override this to
+    // simulate a non-local destination.
+    self.volumeLocalityChecker = ^BOOL(NSString *path) {
+        return [MPFileWatcher pathIsOnLocalVolume:path];
+    };
+
+    // Issue #543: Tests shorten this so coalescing can be exercised quickly.
+    _externalChangeCoalesceInterval = kMPExternalChangeCoalesceInterval;
+
     return self;
 }
 
@@ -456,8 +891,8 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 - (void)windowControllerDidLoadNib:(NSWindowController *)controller
 {
     [super windowControllerDidLoadNib:controller];
-
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    controller.window.toolbarStyle = NSWindowToolbarStyleExpanded;
+    [self installFolderSidebarForController:controller];
 
     // All files use their absolute path to keep their window states.
     NSString *autosaveName = kMPDefaultAutosaveName;
@@ -482,12 +917,13 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     self.renderer = [[MPRenderer alloc] init];
     self.renderer.dataSource = self;
     self.renderer.delegate = self;
+    // Issue #21: rendererFlags is pushed rather than pulled from the
+    // delegate, and -userDefaultsDidChange: only pushes it on a defaults change.
+    // Seed it here so the first render honours the current preferences.
+    self.renderer.rendererFlags = self.preferences.rendererFlags;
+    self.previewVisibleAtLastResize = self.previewVisible;
 
-    for (NSString *key in MPEditorPreferencesToObserve())
-    {
-        [defaults addObserver:self forKeyPath:key
-                      options:NSKeyValueObservingOptionNew context:NULL];
-    }
+    [self registerSharedPreferenceObservers];
     for (NSString *key in MPEditorKeysToObserve())
     {
         [self.editor addObserver:self forKeyPath:key
@@ -504,6 +940,27 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(editorTextDidChange:)
                    name:NSTextDidChangeNotification object:self.editor];
+    // Issue #452: Update the count widget to reflect the editor selection.
+    [center addObserver:self selector:@selector(editorSelectionDidChange:)
+                   name:NSTextViewDidChangeSelectionNotification
+                 object:self.editor];
+    // The editor is not editable while its pane is hidden (see
+    // -splitViewDidResizeSubviews:). An undo or redo replayed through a text
+    // view that is not editable is refused and dropped, so the editor takes
+    // changes for as long as one runs.
+    NSUndoManager *undoManager = self.undoManager;
+    [center addObserver:self selector:@selector(undoManagerWillUndoOrRedo:)
+                   name:NSUndoManagerWillUndoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerWillUndoOrRedo:)
+                   name:NSUndoManagerWillRedoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerDidUndoOrRedo:)
+                   name:NSUndoManagerDidUndoChangeNotification
+                 object:undoManager];
+    [center addObserver:self selector:@selector(undoManagerDidUndoOrRedo:)
+                   name:NSUndoManagerDidRedoChangeNotification
+                 object:undoManager];
     // Issue #320: Use block-based observer with mainQueue to guarantee
     // main-thread delivery of NSUserDefaultsDidChangeNotification.
     __weak typeof(self) weakSelf = self;
@@ -567,6 +1024,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     // can have the correct dimention for size-limiting and stuff. See
     // https://github.com/uranusjr/macdown/issues/236
     [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+        if (self.documentClosed) return;
         [self setupEditor:nil];
         [self redrawDivider];
         [self reloadFromLoadedString];
@@ -593,14 +1051,367 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     }];
 }
 
+// Fix #4: Extracted from -windowControllerDidLoadNib: so a headless test can
+// register the shared-preference (zoom) KVO observer directly, without a
+// loaded nib. Touches only the standardUserDefaults singleton -- no nib
+// outlets involved.
+- (void)registerSharedPreferenceObservers
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in MPEditorPreferencesToObserve())
+    {
+        [defaults addObserver:self forKeyPath:key
+                      options:NSKeyValueObservingOptionNew context:NULL];
+    }
+}
+
+// Fix #4: Extracted from -close (see -registerSharedPreferenceObservers).
+- (void)unregisterSharedPreferenceObservers
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in MPEditorPreferencesToObserve())
+        [defaults removeObserver:self forKeyPath:key];
+}
+
+// Issue #543: A reload can shorten the file out from under the caret, so both
+// ends of the previous selection have to be pulled back inside the new text.
++ (NSRange)selectionRange:(NSRange)range clampedToLength:(NSUInteger)length
+{
+    if (range.location == NSNotFound)
+        return NSMakeRange(0, 0);
+    if (range.location > length)
+        range.location = length;
+    if (range.length > length - range.location)
+        range.length = length - range.location;
+    return range;
+}
+
+#pragma mark - Folder sidebar
+
+// Canonicalise on the way in, so one folder is one workspace however it was
+// reached. `macdown /tmp/proj` and File > Open Folder... on the same directory
+// otherwise produce file:///tmp/proj/ and file:///private/tmp/proj/, which the
+// sync coordinator would treat as two unrelated workspaces -- silently, since
+// everything except sync canonicalises already.
+- (void)setWorkspaceRootURL:(NSURL *)workspaceRootURL
+{
+    _workspaceRootURL =
+        [workspaceRootURL.URLByResolvingSymlinksInPath copy] ?: [workspaceRootURL copy];
+}
+
+- (void)installFolderSidebarForController:(NSWindowController *)controller
+{
+    if (!self.workspaceRootURL)
+        return;
+
+    NSWindow *window = controller.window;
+    NSView *content = window.contentView;
+    MPDocumentSplitView *inner = self.splitView;
+    if (!inner || inner.superview != content)
+        return;   // unexpected hierarchy; skip rather than corrupt the window
+
+    self.sidebarController =
+        [[MPFolderSidebarViewController alloc] initWithRootURL:self.workspaceRootURL];
+    self.sidebarController.sidebarDelegate = self;
+
+    MPSidebarSplitView *outer =
+        [[MPSidebarSplitView alloc] initWithFrame:content.bounds];
+    outer.vertical = YES;
+    outer.dividerStyle = NSSplitViewDividerStyleThin;
+    outer.delegate = self.sidebarController;          // NOT MPDocument
+    // No autosaveName: width persistence + cross-tab sync is owned by
+    // MPSidebarSyncCoordinator; a shared NSSplitView autosave would fight it.
+    outer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    [inner removeFromSuperview];
+
+    NSView *sidebarView = self.sidebarController.view;
+    // Start at this workspace's shared width so this tab matches its siblings.
+    CGFloat startWidth = [[MPSidebarSyncCoordinator sharedCoordinator]
+        sidebarWidthForRoot:self.workspaceRootURL];
+
+    [outer addSubview:sidebarView];                   // index 0 = leading sidebar
+    [outer addSubview:inner];                         // index 1 = editor/preview
+
+    // The sidebar is pinned to a fixed width by the delegate's
+    // -splitView:resizeSubviewsWithOldSize: (holding priorities don't pin during
+    // an autoresize — NSSplitView falls back to proportional resizing).
+    outer.frame = content.bounds;
+    [content addSubview:outer];
+    self.outerSplitView = outer;
+    [outer adjustSubviews];
+    [outer setPosition:startWidth ofDividerAtIndex:0];
+
+    // Match this workspace's visibility (a new tab opened while the sidebar was
+    // hidden in its sibling tabs should also start hidden).
+    if (![[MPSidebarSyncCoordinator sharedCoordinator]
+              sidebarVisibleForRoot:self.workspaceRootURL])
+        [self hideSidebarPane];
+
+    // Live sync across tabs. Width is reported only on a genuine divider drag
+    // (see -outerSplitDidResize:), so opening a tab or resizing the window never
+    // nudges the shared width. Observers are removed in -close (removeObserver:self).
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(outerSplitDidResize:)
+               name:NSSplitViewDidResizeSubviewsNotification object:outer];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(sidebarSyncDidChange:)
+               name:MPSidebarSyncDidChangeNotification object:nil];
+}
+
+// Propagate a width change ONLY when it comes from the user dragging the
+// divider. The same notification also fires for programmatic -setPosition:,
+// window resizing, and tab insertion; those must not broadcast (that reset the
+// shared width every time a tab opened). MPSidebarSplitView knows when it is
+// inside a divider-drag tracking loop, which -[NSApp currentEvent] cannot
+// reliably tell apart from a layout-triggered resize.
+- (void)outerSplitDidResize:(NSNotification *)note
+{
+    if (!self.outerSplitView.isDraggingDivider)
+        return;
+    NSView *sidebarView = self.sidebarController.view;
+    if (sidebarView.superview != self.outerSplitView)
+        return;
+    CGFloat w = NSWidth(sidebarView.frame);
+    if (w > 0)
+        [[MPSidebarSyncCoordinator sharedCoordinator]
+            setSidebarWidth:w forRoot:self.workspaceRootURL source:self];
+}
+
+// Whether the sidebar is actually on screen. The pane can be absent (hidden via
+// ⌘\, which removes it so no divider is drawn) or present but collapsed to zero
+// width by a divider drag; both read as not visible.
+- (BOOL)isSidebarVisible
+{
+    NSView *sidebarView = self.sidebarController.view;
+    if (!self.outerSplitView || sidebarView.superview != self.outerSplitView)
+        return NO;
+    return ![self.outerSplitView isSubviewCollapsed:sidebarView];
+}
+
+- (void)showSidebarPane
+{
+    NSSplitView *outer = self.outerSplitView;
+    NSView *sidebarView = self.sidebarController.view;
+    if (!outer)
+        return;
+    // The coordinator is the single source of truth for this workspace's
+    // width; it is the only one that sees this tab's own divider drags, which
+    // -sidebarSyncDidChange: skips because it ignores its own broadcasts.
+    CGFloat w = [[MPSidebarSyncCoordinator sharedCoordinator]
+        sidebarWidthForRoot:self.workspaceRootURL];
+    if (sidebarView.superview == outer)
+    {
+        // Present but dragged shut: reopen it at the workspace's width. A
+        // collapsed pane is left hidden by AppKit, and it can also be re-added
+        // in that state, so clear it here rather than rely on -setPosition:.
+        if ([outer isSubviewCollapsed:sidebarView] || sidebarView.hidden)
+        {
+            sidebarView.hidden = NO;
+            [outer setPosition:w ofDividerAtIndex:0];
+        }
+        return;
+    }
+    sidebarView.hidden = NO;
+    [outer addSubview:sidebarView positioned:NSWindowBelow relativeTo:self.splitView];
+    [outer adjustSubviews];
+    [outer setPosition:w ofDividerAtIndex:0];
+}
+
+- (void)hideSidebarPane
+{
+    NSSplitView *outer = self.outerSplitView;
+    NSView *sidebarView = self.sidebarController.view;
+    if (!outer || sidebarView.superview != outer)
+        return;
+    [sidebarView removeFromSuperview];          // removing the pane draws no divider
+    [outer adjustSubviews];
+}
+
+- (IBAction)toggleFolderSidebar:(id)sender
+{
+    if (!self.sidebarController || !self.outerSplitView)
+        return;
+    BOOL shown = self.isSidebarVisible;
+    if (shown)
+        [self hideSidebarPane];
+    else
+        [self showSidebarPane];
+    // Broadcast so the other tabs of THIS workspace match.
+    [[MPSidebarSyncCoordinator sharedCoordinator]
+        setSidebarVisible:!shown forRoot:self.workspaceRootURL source:self];
+}
+
+// Another tab of the SAME workspace changed the shared width/visibility: match
+// it here. Changes from a window open on a different folder are ignored — those
+// are independent workspaces that happen to share the process.
+- (void)sidebarSyncDidChange:(NSNotification *)note
+{
+    if (note.object == self)
+        return;                                  // ignore our own change
+    NSString *kind = note.userInfo[MPSidebarSyncKindKey];
+    NSURL *root = note.userInfo[MPSidebarSyncRootKey];
+    if (![root.absoluteString isEqualToString:self.workspaceRootURL.absoluteString])
+        return;                                  // a different workspace
+
+    MPSidebarSyncCoordinator *coord = [MPSidebarSyncCoordinator sharedCoordinator];
+    if ([kind isEqualToString:MPSidebarSyncKindWidth])
+    {
+        CGFloat width = [coord sidebarWidthForRoot:self.workspaceRootURL];
+        if (self.sidebarController.view.superview == self.outerSplitView)
+            [self.outerSplitView setPosition:width ofDividerAtIndex:0];
+    }
+    else if ([kind isEqualToString:MPSidebarSyncKindVisible])
+    {
+        if ([coord sidebarVisibleForRoot:self.workspaceRootURL])
+            [self showSidebarPane];
+        else
+            [self hideSidebarPane];
+    }
+}
+
++ (MPDocument *)openDocumentForFileURL:(NSURL *)url
+{
+    NSDocument *doc =
+        [[NSDocumentController sharedDocumentController] documentForURL:url];
+    return [doc isKindOfClass:[MPDocument class]] ? (MPDocument *)doc : nil;
+}
+
+// What to show the user when opening a sidebar file produced no document.
+// Returns nil when there is nothing worth reporting. Split out from the
+// presentation so it can be tested without putting a modal alert on screen.
++ (NSError *)sidebarOpenErrorForError:(NSError *)error URL:(NSURL *)url
+{
+    // The user cancelling (e.g. at an authentication prompt) is not a failure.
+    if ([error.domain isEqualToString:NSCocoaErrorDomain]
+        && error.code == NSUserCancelledError)
+    {
+        return nil;
+    }
+    if (error)
+        return error;
+
+    // No document and no error: synthesise one rather than fail silently.
+    NSString *fmt = NSLocalizedString(@"The file “%@” could not be opened.",
+                                      @"Sidebar file open failure");
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[NSLocalizedDescriptionKey] =
+        [NSString stringWithFormat:fmt, url.lastPathComponent ?: @""];
+    if (url)
+        info[NSURLErrorKey] = url;
+    return [NSError errorWithDomain:NSCocoaErrorDomain
+                               code:NSFileReadUnknownError userInfo:info];
+}
+
+- (void)presentSidebarOpenError:(NSError *)error forURL:(NSURL *)url
+{
+    NSError *toShow = [MPDocument sidebarOpenErrorForError:error URL:url];
+    if (toShow)
+        [self presentError:toShow];
+}
+
+- (void)folderSidebar:(MPFolderSidebarViewController *)sidebar
+   didActivateFileURL:(NSURL *)url
+{
+    // 1. Already open? Just raise that tab. The highlight belongs in the tab
+    //    that displays the file, which is the one being raised — not this one,
+    //    which goes on showing whatever it had.
+    MPDocument *existing = [MPDocument openDocumentForFileURL:url];
+    if (existing)
+    {
+        [existing showWindows];
+        [existing.sidebarController selectFileURL:url];
+        return;
+    }
+
+    // 2. Open without display so we can set the workspace root before the
+    //    nib loads (so the new tab gets its own sidebar), then tab it in.
+    NSWindow *hostWindow = self.windowControllers.firstObject.window;
+    NSURL *root = self.workspaceRootURL;
+    NSDocumentController *c = [NSDocumentController sharedDocumentController];
+    [c openDocumentWithContentsOfURL:url display:NO
+                  completionHandler:^(NSDocument *opened, BOOL wasOpen, NSError *err) {
+        if (wasOpen)
+        {
+            // Its nib has already loaded, so setting workspaceRootURL now would
+            // be ignored while still overwriting the root it syncs against.
+            [opened showWindows];
+            if ([opened isKindOfClass:[MPDocument class]])
+                [((MPDocument *)opened).sidebarController selectFileURL:url];
+            return;
+        }
+        if (![opened isKindOfClass:[MPDocument class]])
+        {
+            // display:NO opts out of NSDocumentController's automatic error
+            // alert, so a file that was deleted or is unreadable would fail
+            // silently — report it ourselves.
+            [self presentSidebarOpenError:err forURL:url];
+            return;
+        }
+        MPDocument *mp = (MPDocument *)opened;
+        mp.workspaceRootURL = root;
+        if (mp.windowControllers.count == 0)
+            [mp makeWindowControllers];
+        NSWindow *newWindow = mp.windowControllers.firstObject.window;
+        if (hostWindow && newWindow && newWindow != hostWindow)
+            [hostWindow addTabbedWindow:newWindow ordered:NSWindowAbove];
+        [mp showWindows];
+        [mp.sidebarController selectFileURL:url];
+    }];
+}
+
+// Shared by three paths: the initial document open, a manual Revert, and an
+// external-change reload (silent or post-Discard). The selection/scroll
+// preservation below therefore affects all three — a change made here for one
+// caller changes the behaviour of the others too.
 - (void)reloadFromLoadedString
 {
     if (self.editor && self.renderer && self.highlighter)
     {
         if (self.loadedString)
         {
+            // Issue #543: Assigning the editor's whole string moves the
+            // insertion point back to the top of the document. That was easy
+            // to live with while reloads were rare, but an external change now
+            // reloads silently whenever there is nothing unsaved to lose, so
+            // the caret and scroll position are captured and put back. The
+            // selection is restored before the scroll because -setSelectedRange:
+            // does not scroll to reveal the selection, so the order is safe.
+            NSRange previousSelection = self.editor.selectedRange;
+            NSScrollView *scrollView = self.editor.enclosingScrollView;
+            NSRect previousVisibleRect =
+                scrollView ? self.editor.visibleRect : NSZeroRect;
+
             self.editor.string = self.loadedString;
             self.loadedString = nil;
+            [self.highlighter clearHighlighting];
+            [self.highlighter readClearTextStylesFromTextView];
+
+            self.editor.selectedRange =
+                [MPDocument selectionRange:previousSelection
+                           clampedToLength:self.editor.string.length];
+            if (scrollView)
+            {
+                // -[MPEditorView setString:] enqueues a content-geometry
+                // update when Scrolls Past End is on, which would resize the
+                // scrollable area out from under an immediate scroll. Going
+                // through the main queue puts this after that block.
+                //
+                // Because the restore is deferred, a second reload can start
+                // before this block runs; bump a generation and let a
+                // superseded block bail rather than snap back to a stale rect.
+                self.externalReloadScrollGeneration++;
+                NSUInteger expectedGeneration = self.externalReloadScrollGeneration;
+                MPEditorView *editor = self.editor;
+                __weak MPDocument *weakSelf = self;
+                [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+                    MPDocument *strongSelf = weakSelf;
+                    if (!strongSelf ||
+                        strongSelf.externalReloadScrollGeneration != expectedGeneration)
+                        return;
+                    [editor scrollRectToVisible:previousVisibleRect];
+                }];
+            }
         }
 
         // Gap 8: Claim editor ownership before rendering so that the full-reload
@@ -626,6 +1437,17 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (void)close
 {
+    self.documentClosed = YES;
+    [self stopFileWatching];
+    // Resource watchers outlive saves, which restart only the document's own
+    // watcher, so that the stamps and the watching survive a save.
+    [self.resourceWatcherSet stopAll];
+    [self.renderCompletionHandlers removeAllObjects];
+    self.pdfExportURL = nil;
+    self.renderer.delegate = nil;
+    self.renderer.dataSource = nil;
+    self.preview.editingDelegate = nil;
+    self.preview.resourceLoadDelegate = nil;
     if (self.needsToUnregister)
     {
         // Close can be called multiple times, but this can only be done once.
@@ -643,6 +1465,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
         // Issue #290: Stop file watching to prevent leaks
         [self stopFileWatching];
+        [self.sidebarController stopWatching];
 
         // Need to cleanup these so that callbacks won't crash the app.
         [self.highlighter deactivate];
@@ -663,10 +1486,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         [[NSNotificationCenter defaultCenter] removeObserver:self];
         [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
 
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-
-        for (NSString *key in MPEditorPreferencesToObserve())
-            [defaults removeObserver:self forKeyPath:key];
+        [self unregisterSharedPreferenceObservers];
         for (NSString *key in MPEditorKeysToObserve())
             [self.editor removeObserver:self forKeyPath:key];
     }
@@ -689,9 +1509,17 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     // Prevent save dialog on an unnamed, empty document. The file will still
     // show as modified (because it is), but no save dialog will be presented
     // when the user closes it.
-    if (!self.presentedItemURL && !self.editor.string.length)
+    if (!self.presentedItemURL && !self.markdown.length)
         return NO;
     return [super isDocumentEdited];
+}
+
+// A separate scheduling boundary lets tests advance save completions without
+// depending on wall-clock margins on a busy runner.
+- (void)scheduleSaveProtectionEnd:(dispatch_block_t)completion
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), completion);
 }
 
 - (BOOL)writeToURL:(NSURL *)url ofType:(NSString *)typeName
@@ -699,11 +1527,14 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 {
     // Issue #290: Mark that we're saving to avoid triggering reload
     self.isSelfSaving = YES;
+    NSUInteger saveGeneration = ++self.saveGeneration;
 
     // Issue #290: Capture previous URL before super updates it (for Save As detection)
     NSURL *previousURL = self.fileURL;
 
-    if (self.preferences.editorEnsuresNewlineAtEndOfFile)
+    // Inserting the newline would commit a pending input method composition.
+    if (self.preferences.editorEnsuresNewlineAtEndOfFile
+        && !self.editor.hasMarkedText)
     {
         NSCharacterSet *newline = [NSCharacterSet newlineCharacterSet];
         NSString *text = self.editor.string;
@@ -711,35 +1542,120 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         if (end && ![newline characterIsMember:[text characterAtIndex:end - 1]])
         {
             NSRange selection = self.editor.selectedRange;
+            // The editor is not editable while its pane is hidden (see
+            // -splitViewDidResizeSubviews:), and would refuse the insert.
+            BOOL editable = self.editor.editable;
+            self.editor.editable = YES;
             [self.editor insertText:@"\n" replacementRange:NSMakeRange(end, 0)];
+            self.editor.editable = editable;
             self.editor.selectedRange = selection;
         }
     }
 
+    self.pendingDiskFingerprint = nil;
+    self.collectingDiskFingerprint = YES;
     BOOL result = [super writeToURL:url ofType:typeName error:outError];
+    self.collectingDiskFingerprint = NO;
+    if (result && [url isEqual:self.fileURL])
+        self.diskContentFingerprint = self.pendingDiskFingerprint;
 
     // Issue #290: Clear save flag after a short delay to ensure
     // the file watcher doesn't trigger (events may be coalesced)
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        self.isSelfSaving = NO;
-    });
+    [self scheduleSaveProtectionEnd:^{
+        if (self.saveGeneration == saveGeneration)
+            self.isSelfSaving = NO;
+    }];
 
     // If URL changed (Save As), restart watching the new file
     if (result && (!previousURL || ![url isEqual:previousURL]))
     {
-        // URL was updated by super, restart watching the new file
         dispatch_async(dispatch_get_main_queue(), ^{
+            // URL was updated by super, restart watching the new file
             [self startFileWatching];
+
+            // A new path also appeared on disk. Folder sidebars watch with
+            // kFSEventStreamCreateFlagIgnoreSelf (so ordinary re-saves don't
+            // cause a reload storm), which also means they never see files WE
+            // create — tell them directly.
+            //
+            // The test is on the document's own URL, not on `url`: a safe save
+            // hands -writeToURL: a path inside an NSItemReplacementDirectory
+            // and swaps it into place afterwards, so `url` is never the file
+            // the user ends up with. By the time this block runs NSDocument has
+            // updated fileURL, so a change against previousURL means a first
+            // save or a Save As — the cases that add a path to the tree.
+            NSURL *saved = self.fileURL;
+            if (saved && ![saved isEqual:previousURL])
+            {
+                [[MPSidebarSyncCoordinator sharedCoordinator]
+                    notifyFileSavedAtURL:saved source:self];
+            }
         });
     }
 
     return result;
 }
 
+- (BOOL)writeSafelyToURL:(NSURL *)url ofType:(NSString *)typeName
+         forSaveOperation:(NSSaveOperationType)saveOperation
+                    error:(NSError *__autoreleasing *)outError
+{
+    // Issue #371: NSDocument's default "safe save" writes to a temp file and
+    // swaps it into place via NSFileCoordinator, plus checks the destination's
+    // on-disk modification date for conflicts. Both are unreliable on
+    // FUSE/network volumes (mtime semantics are inconsistent, and the
+    // temp-file swap can fail outright), producing a spurious "changed by
+    // another application" conflict dialog followed by a hard save failure.
+    // The "volume does not support permanent version storage" prompt is also
+    // raised from within this same call chain, so it should no longer appear
+    // for these documents either — confirmed by code inspection, but as with
+    // the rest of this method, real-world behavior on an actual network mount
+    // has not been (and cannot be, in CI) directly observed.
+    //
+    // For non-local destinations, skip NSFileCoordinator-mediated coordination
+    // entirely and write directly. This is a deliberate trade-off: the
+    // coordinated temp-file dance is itself what's unreliable on these
+    // volumes, and MPFileWatcher already declines to watch (i.e. act as a
+    // file presenter for) non-local paths, so there's no in-process presenter
+    // left to race with here.
+    //
+    // Checked against `url` (the destination), not self.fileURL, so a Save As
+    // across volumes is classified by where the file is going, not where it
+    // came from.
+    NSData *previousFingerprint = self.diskContentFingerprint;
+    BOOL result;
+    if ([self shouldBypassSafeSaveForURL:url])
+    {
+        result = [self writeToURL:url ofType:typeName
+                forSaveOperation:saveOperation
+             originalContentsURL:self.fileURL error:outError];
+    }
+    else
+        result = [super writeSafelyToURL:url ofType:typeName
+                       forSaveOperation:saveOperation error:outError];
+    // A recovery autosave is not a write to the original file. Publish the
+    // exact serialized snapshot only after the complete safe save succeeds.
+    self.diskContentFingerprint = result && saveOperation != NSAutosaveElsewhereOperation
+        ? self.pendingDiskFingerprint : previousFingerprint;
+    return result;
+}
+
+// Issue #371: Split out for test exposure. Checks `url` (the save
+// destination) rather than self.fileURL, so Save As across volumes is
+// classified by where the file is going, not where it came from. Goes
+// through volumeLocalityChecker (rather than calling MPFileWatcher directly)
+// so tests can simulate a non-local destination without a real network mount.
+- (BOOL)shouldBypassSafeSaveForURL:(NSURL *)url
+{
+    return url.isFileURL && !self.volumeLocalityChecker(url.path);
+}
+
 - (NSData *)dataOfType:(NSString *)typeName error:(NSError **)outError
 {
-    return [self.editor.string dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = [self.markdown dataUsingEncoding:NSUTF8StringEncoding];
+    if (data && self.collectingDiskFingerprint)
+        self.pendingDiskFingerprint = MPDocumentContentFingerprint(data);
+    return data;
 }
 
 - (BOOL)readFromData:(NSData *)data ofType:(NSString *)typeName
@@ -748,7 +1664,15 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     NSString *content = [[NSString alloc] initWithData:data
                                               encoding:NSUTF8StringEncoding];
     if (!content)
+    {
+        if (outError)
+            *outError = [NSError errorWithDomain:NSCocoaErrorDomain
+                                            code:NSFileReadInapplicableStringEncodingError
+                                        userInfo:@{NSStringEncodingErrorKey: @(NSUTF8StringEncoding)}];
         return NO;
+    }
+
+    self.diskContentFingerprint = MPDocumentContentFingerprint(data);
 
     // Normalize Windows CRLF to LF (Issue #382)
     content = [content stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
@@ -850,13 +1774,17 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
                 [printDelegate methodSignatureForSelector:printSelector];
             invocation = [NSInvocation invocationWithMethodSignature:signature];
             invocation.target = printDelegate;
-            if (context)
-                [invocation setArgument:&context atIndex:2];
+            invocation.selector = printSelector;
+            // The selector is -document:didPrint:contextInfo:. The document
+            // and the result are filled in when printing finishes.
+            [invocation setArgument:&context atIndex:4];
+            [invocation retainArguments];
         }
+        // -document:didPrint:context: releases the invocation.
         [super printDocumentWithSettings:settings
                           showPrintPanel:showPanel delegate:self
                         didPrintSelector:@selector(document:didPrint:context:)
-                             contextInfo:(void *)invocation];
+                             contextInfo:(__bridge_retained void *)invocation];
     }];
 }
 
@@ -864,7 +1792,21 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 {
     BOOL result = [super validateUserInterfaceItem:item];
     SEL action = item.action;
-    if (action == @selector(toggleToolbar:))
+    
+    // Zoom menu validation
+    if (action == @selector(zoomIn:))
+    {
+        return self.zoomMultiplier < kMPMaxZoom;
+    }
+    else if (action == @selector(zoomOut:))
+    {
+        return self.zoomMultiplier > kMPMinZoom;
+    }
+    else if (action == @selector(resetZoom:))
+    {
+        return fabs(self.zoomMultiplier - 1.0) > 0.001;
+    }
+    else if (action == @selector(toggleToolbar:))
     {
         NSMenuItem *it = ((NSMenuItem *)item);
         it.title = self.toolbarVisible ?
@@ -876,7 +1818,11 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     else if (action == @selector(togglePreviewPane:))
     {
         NSMenuItem *it = ((NSMenuItem *)item);
-        it.hidden = (!self.previewVisible && self.previousSplitRatio < 0.0);
+        // Issue #649: hidden only when neither pane shows and there is no
+        // ratio to restore. A pane collapsed in a restored layout leaves
+        // previousSplitRatio unset, and Restore must still be offered.
+        it.hidden = (!self.previewVisible && !self.editorVisible
+                     && self.previousSplitRatio < 0.0);
         it.title = self.previewVisible ?
             NSLocalizedString(@"Hide Preview Pane",
                               @"Toggle preview pane menu item") :
@@ -893,7 +1839,8 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     else if (action == @selector(toggleEditorPane:))
     {
         NSMenuItem *it = ((NSMenuItem *)item);
-        it.hidden = (!self.editorVisible && self.previousSplitRatio < 0.0);
+        it.hidden = (!self.editorVisible && !self.previewVisible
+                     && self.previousSplitRatio < 0.0);
         it.title = self.editorVisible ?
             NSLocalizedString(@"Hide Editor Pane",
                               @"Toggle editor pane menu item") :
@@ -907,6 +1854,33 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
             return NO;
         }
     }
+    else if (action == @selector(toggleAutoSave:))
+    {
+        if ([(id)item isKindOfClass:[NSMenuItem class]])
+            ((NSMenuItem *)item).state = self.preferences.editorAutoSave ?
+                NSControlStateValueOn : NSControlStateValueOff;
+    }
+    else if (action == @selector(toggleInvisibleCharacters:))
+    {
+        NSMenuItem *it = ((NSMenuItem *)item);
+        it.state = self.preferences.editorShowsInvisibleCharacters
+            ? NSControlStateValueOn : NSControlStateValueOff;
+        return self.editor != nil;
+    }
+    else if (action == @selector(selectDocumentZoom:))
+    {
+        return YES;
+    }
+    else if (action == @selector(toggleFolderSidebar:))
+    {
+        NSMenuItem *it = ((NSMenuItem *)item);
+        BOOL hasWorkspace = (self.workspaceRootURL != nil);
+        BOOL shown = hasWorkspace && self.isSidebarVisible;
+        it.title = shown
+            ? NSLocalizedString(@"Hide Sidebar", @"View menu item")
+            : NSLocalizedString(@"Show Sidebar", @"View menu item");
+        return hasWorkspace;
+    }
     return result;
 }
 
@@ -917,6 +1891,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 {
     [self redrawDivider];
     self.editor.editable = self.editorVisible;
+    [self renderIfPreviewBecameVisible];
     // Issue #377: Track divider-drag collapses. When the ratio transitions from
     // a non-collapsed value to 0 or 1, save the pre-collapse ratio to
     // previousSplitRatio so the menu item remains visible (not hidden).
@@ -1037,7 +2012,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 - (BOOL)textViewShouldDeleteBackward:(NSTextView *)textView
 {
     NSRange selectedRange = textView.selectedRange;
-    if (self.preferences.editorCompleteMatchingCharacters)
+    if (self.preferences.editorCompleteMatchingCharacters && !selectedRange.length)
     {
         NSUInteger location = selectedRange.location;
         if ([textView deleteMatchingCharactersAround:location])
@@ -1069,10 +2044,10 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     NSLayoutManager *manager = textView.layoutManager;
     NSTextContainer *container = textView.textContainer;
     NSRect targetRect =
-        [manager boundingRectForGlyphRange:NSMakeRange(location, 1)
+        [manager boundingRectForGlyphRange:[manager glyphRangeForCharacterRange:NSMakeRange(location, 1) actualCharacterRange:NULL]
                            inTextContainer:container];
     NSRect currentRect =
-        [manager boundingRectForGlyphRange:NSMakeRange(cur, 1)
+        [manager boundingRectForGlyphRange:[manager glyphRangeForCharacterRange:NSMakeRange(cur, 1) actualCharacterRange:NULL]
                            inTextContainer:container];
     if (targetRect.origin.y != currentRect.origin.y)
         return YES;
@@ -1086,14 +2061,51 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (NSURLRequest *)webView:(WebView *)sender resource:(id)identifier willSendRequest:(NSURLRequest *)request redirectResponse:(NSURLResponse *)redirectResponse fromDataSource:(WebDataSource *)dataSource
 {
-
+    // The MathJax loader is served from the bundle, carrying its "?config=…"
+    // query so MathJax still loads the right combined config.
     if ([[request.URL lastPathComponent] isEqualToString:@"MathJax.js"])
     {
         NSURLComponents *origComps = [NSURLComponents componentsWithURL:[request URL] resolvingAgainstBaseURL:YES];
         NSURLComponents *updatedComps = [NSURLComponents componentsWithURL:[[NSBundle mainBundle] URLForResource:@"MathJax" withExtension:@"js" subdirectory:@"MathJax"] resolvingAgainstBaseURL:NO];
         [updatedComps setQueryItems:[origComps queryItems]];
 
-        request = [NSURLRequest requestWithURL:[updatedComps URL]];
+        return [NSURLRequest requestWithURL:[updatedComps URL]];
+    }
+
+    // The TeX HTML-CSS web fonts also ship in the bundle. Serve them locally too:
+    // without the fonts local, the HTML-CSS output jax waits on a render-time
+    // web-font fetch and, when it times out, falls back to bitmap image fonts
+    // that pixelate on zoom. Any MathJax CDN resource whose path maps to a file
+    // present in the bundle is redirected; the rest (config, jax.js, fontdata.js)
+    // fall through to the CDN unchanged, so this only ever short-circuits a load
+    // to a file that exists. The "?V=…" query is dropped — a file: URL with a
+    // query may not resolve, which would fail the load back into the fallback.
+    NSURL *cdn = [NSURL URLWithString:kMPMathJaxCDN];
+    NSURL *url = request.URL;
+    if (cdn.host.length && [url.host isEqualToString:cdn.host])
+    {
+        // Directory on the CDN that holds MathJax.js, e.g.
+        // "/ajax/libs/mathjax/2.7.3/". The trailing slash keeps a sibling
+        // version directory (…/2.7.30/) from matching this one's prefix.
+        NSString *prefix = [[cdn.path stringByDeletingLastPathComponent]
+                            stringByAppendingString:@"/"];
+        if ([url.path hasPrefix:prefix])
+        {
+            NSString *subpath = [url.path substringFromIndex:prefix.length];
+            NSURL *mathJaxDir =
+                [[NSBundle mainBundle].resourceURL URLByAppendingPathComponent:@"MathJax"];
+            NSURL *local = [mathJaxDir URLByAppendingPathComponent:subpath]
+                .URLByStandardizingPath;
+            // NSURL.path decodes "%2F", so a "..%2F" in the request path
+            // becomes "../" here. Only serve files that stay under MathJax/.
+            NSString *dirPath = [mathJaxDir.URLByStandardizingPath.path
+                                 stringByAppendingString:@"/"];
+            if (subpath.length && [local.path hasPrefix:dirPath] &&
+                [[NSFileManager defaultManager] fileExistsAtPath:local.path])
+            {
+                request = [NSURLRequest requestWithURL:local];
+            }
+        }
     }
 
     return request;
@@ -1103,6 +2115,11 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (void)webView:(WebView *)sender didCommitLoadForFrame:(WebFrame *)frame
 {
+    // A subframe commit would disable flushing and replace the listener with
+    // nothing left to undo either.
+    if (frame != sender.mainFrame)
+        return;
+
     NSWindow *window = sender.window;
 
     @synchronized(window) {
@@ -1120,6 +2137,24 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         [listener addCallback:MPGetPreviewLoadingCompletionHandler(self)
                        forKey:@"End"];
         [sender.windowScriptObject setValue:listener forKey:@"MathJaxListener"];
+    }
+}
+
+// Issue #765: a full load held up by a slow subresource, such as a remote
+// image, may never finish. Once its document is parsed, a render can replace
+// the body in place, so the renders deferred while it loaded go ahead here.
+// WebKit calls this optional delegate method (WebFrameLoadDelegatePrivate.h)
+// when the frame's DOM is complete, before its subresources have loaded.
+- (void)webView:(WebView *)sender didFinishDocumentLoadForFrame:(WebFrame *)frame
+{
+    if (frame != sender.mainFrame)
+        return;
+
+    self.alreadyRenderingInWeb = NO;
+    if (self.renderToWebPending)
+    {
+        self.renderToWebPending = NO;
+        [self.renderer parseAndRenderNow];
     }
 }
 
@@ -1147,8 +2182,18 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
     self.renderToWebPending = NO;
 
-    // Issue #16: Invoke deferred operation handlers after render completes
-    [self invokeRenderCompletionHandlers];
+    // Issue #16: Invoke deferred operation handlers after render completes.
+    // Only the main frame counts: a subframe finishes before the main frame's
+    // own resources have loaded.
+    if (frame == sender.mainFrame)
+        [self invokeRenderCompletionHandlersAfterTypesetting];
+
+    // Re-apply the preview pane page-size multiplier. WebKit resets the
+    // multiplier when a new document loads, so each finished mainFrame load
+    // needs to restore the user's preference. Restrict to mainFrame so
+    // subframe (e.g. iframe) loads do not stomp the top-level zoom.
+    if (frame == sender.mainFrame)
+        [self applyPreviewZoom];
 }
 
 - (void)webView:(WebView *)sender didFailLoadWithError:(NSError *)error
@@ -1392,6 +2437,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     NSURL *baseUrl = self.fileURL;
     if (!baseUrl)   // Unsaved doument; just use the default URL.
         baseUrl = self.preferences.htmlDefaultDirectoryUrl;
+    baseUrl = [self previewSafeBaseURL:baseUrl];
 
     self.manualRender = self.preferences.markdownManualRender;
 
@@ -1401,22 +2447,45 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     if (self.resourceWatcherSet && baseUrl)
     {
         NSSet *paths = MPLocalFilePathsInHTML(html, baseUrl);
-        [self.resourceWatcherSet updateWatchedPaths:paths];
+        NSSet<NSString *> *newPaths =
+            [self.resourceWatcherSet updateWatchedPaths:paths];
+
+        // Issue #349: This HTML was generated before these files' stamps
+        // were recorded. Stamp them here, so the page never shows a copy
+        // the WebView cached before they were watched.
+        if (newPaths.count)
+        {
+            NSMutableDictionary<NSString *, NSNumber *> *stamps =
+                [NSMutableDictionary dictionary];
+            for (NSString *path in newPaths)
+                stamps[path] =
+                    @([self.renderer bumpTimestampForResourcePath:path]);
+            html = MPApplyCacheBusting(html, stamps, baseUrl);
+        }
     }
 
-    // Check if CSS style or highlighting theme has changed.
-    // If either changed, we must do a full reload to update <head> with new CSS links.
-    NSString *newStyleName = self.preferences.effectiveHtmlStyleName;
-    NSString *newHighlightingTheme = self.preferences.htmlHighlightingThemeName;
-    BOOL stylesChanged = !MPAreNilableStringsEqual(self.currentStyleName, newStyleName) ||
-                         !MPAreNilableStringsEqual(self.currentHighlightingThemeName, newHighlightingTheme);
+    // Body-only replacement preserves scroll position, but it also preserves
+    // every script and stylesheet from the previous page. Compare the generated
+    // head plus script tags so newly required Prism language components (and any
+    // other page resource) trigger a full load. This matters during initial open when
+    // an empty render can finish before the render containing the file's fenced
+    // code blocks. Related to GitHub issue #594.
+    NSString *newPreviewResourceHTML = MPPreviewResourceHTML(html);
+    BOOL resourcesChanged =
+        !MPAreNilableStringsEqual(self.currentPreviewResourceHTML,
+                                  newPreviewResourceHTML);
 
     // Try DOM replacement to preserve scroll position.
     // MathJax re-typesetting is handled via MathJax.Hub.Queue, which serializes
     // the async typesetting correctly. Scroll is restored after typesetting completes.
-    // Skip DOM replacement if styles changed, since <head> CSS links need updating.
+    // Skip DOM replacement if generated page resources changed.
     // Related to issue #325.
-    if (self.isPreviewReady && [self.currentBaseUrl isEqualTo:baseUrl] && !stylesChanged)
+    // Issue #16: Also skip it while -performAfterRender: handlers are waiting.
+    // They are invoked when a full load finishes, which is after the page's
+    // images and other resources have loaded.
+    BOOL handlersWaiting = self.renderCompletionHandlers.count > 0;
+    if (self.isPreviewReady && [self.currentBaseUrl isEqualTo:baseUrl]
+            && !resourcesChanged && !handlersWaiting)
     {
         DOMDocument *doc = self.preview.mainFrame.DOMDocument;
         DOMNodeList *bodyNodes = [doc getElementsByTagName:@"body"];
@@ -1437,6 +2506,13 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
                 NSString *bodyContent = [html substringWithRange:[result rangeAtIndex:1]];
 
                 CGFloat scrollBefore = NSMinY(self.preview.enclosingScrollView.contentView.bounds);
+                // Flushing is disabled only between a full load's commit and
+                // its completion handler, which runs at MathJax's "End". That
+                // handler restores lastPreviewScrollTop before this render's
+                // queued scrollTo runs, so scroll to the same position.
+                if (self.preferences.htmlMathJax
+                        && self.preview.window.isFlushWindowDisabled)
+                    scrollBefore = self.lastPreviewScrollTop;
 
                 // Only replace body content, preserving head (CSS, scripts)
                 JSContext *context = self.preview.mainFrame.javaScriptContext;
@@ -1451,6 +2527,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
                     @"  body.innerHTML = html;"
                     @"  if(window.Prism){Prism.highlightAll();}"
                     @"  if(typeof window.macdownInitTaskList==='function'){window.macdownInitTaskList();}"
+                    @"  if(typeof window.macdownInitTableResize==='function'){window.macdownInitTableResize();}"
                     @"  if(window.MathJax&&MathJax.Hub){"
                     @"    MathJax.Hub.Queue(['Typeset',MathJax.Hub]);"
                     @"    MathJax.Hub.Queue(function(){"
@@ -1467,8 +2544,11 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
                 // Issue #325 / Commit 8 (gap 9): Set up MathJax completion callback to
                 // update header locations after typesetting, which may change document height.
-                // This overwrites the initial-load "End" listener, which is safe because
-                // isPreviewReady guarantees the initial load completed.
+                // This replaces the page's listener; the replacement carries the
+                // full load's "End" handler too. That
+                // load has at least finished parsing: before the first load
+                // completes renders reload the page, and while a later full
+                // load is still parsing they wait for it.
                 //
                 // Generation counter: increment before capturing so that stale callbacks
                 // from a superseded render are no-ops. Only the most recent render's
@@ -1494,6 +2574,11 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
                         }
                         strongSelf->_scrollOwner = MPScrollOwnerNeither;
                     } forKey:@"DOMReplacementDone"];
+                    // init.js's "End" hook invokes whichever listener is current
+                    // when "End" posts. If the full load's "End" is still
+                    // pending, its completion handler must be on this one.
+                    [listener addCallback:MPGetPreviewLoadingCompletionHandler(self)
+                                   forKey:@"End"];
                     [self.preview.windowScriptObject setValue:listener
                                                       forKey:@"MathJaxListener"];
                 }
@@ -1525,11 +2610,25 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         }
     }
 
+    // Issue #441: The full-reload completion handler unconditionally restores the
+    // preview to lastPreviewScrollTop to avoid a flash-to-top. When sync is OFF the
+    // preview scrolls independently, so capture its actual position here — before the
+    // load blanks the view — so the restore preserves where the user is rather than
+    // an editor-derived position left over from when sync was ON.
+    if (!self.preferences.editorSyncScrolling && self.preview.enclosingScrollView)
+        self.lastPreviewScrollTop =
+            NSMinY(self.preview.enclosingScrollView.contentView.bounds);
+
     // Fall back to full reload
     [self.preview.mainFrame loadHTMLString:html baseURL:baseUrl];
+    // Re-apply preview zoom immediately. The WebKit page-size multiplier
+    // is reset by a fresh load; calling it now (in addition to the
+    // didFinishLoadForFrame callback) shortens the visible window where
+    // the preview could briefly render at 100% before our preference
+    // takes effect.
+    [self applyPreviewZoom];
     self.currentBaseUrl = baseUrl;
-    self.currentStyleName = newStyleName;
-    self.currentHighlightingThemeName = newHighlightingTheme;
+    self.currentPreviewResourceHTML = newPreviewResourceHTML;
 }
 
 - (NSURL *)rendererBaseURL:(MPRenderer *)renderer
@@ -1537,7 +2636,48 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     NSURL *baseUrl = self.fileURL;
     if (!baseUrl)
         baseUrl = self.preferences.htmlDefaultDirectoryUrl;
-    return baseUrl;
+    return [self previewSafeBaseURL:baseUrl];
+}
+
+// Issues #405 and #431: On macOS 26, WebKit silently refuses to load file://
+// preview content when the base resource is the real document file, based on
+// file metadata WebKit inspects but the editor — which reads bytes via
+// NSDocument, not WebKit — does not. The preview blanks while the editor works
+// fine. Two known triggers, neither of which lives in the document bytes:
+//
+//   * The execute bit (0700) that some sync clients (notably OneDrive) set on
+//     every synced file and revert after any manual `chmod -x`.
+//   * Stale TCC / provenance / app-association state carried by a file's inode
+//     and birthtime across its history (issue #431). `xattr -c` cannot clear it
+//     because the relevant attributes are kernel-protected, and copying the
+//     bytes to a fresh inode makes the very same content render correctly.
+//
+// Because there is no reliable runtime signal that a given file will trigger a
+// blank load, and because the base URL is only ever needed for the document's
+// *directory* — relative resource resolution, MPLocalFilePathsInHTML, cache
+// busting, and the MPURLSecurityPolicy scope check (which keys off the base
+// URL's parent directory) — the real document file never needs to be the base
+// resource at all. Whenever the base URL points at a real file, substitute a
+// non-existent sentinel in the same directory. WebKit then never inspects the
+// document file as its base resource, while everything that depends on the
+// directory is unchanged. Directory base URLs (unsaved documents use the default
+// HTML directory), non-existent paths, and non-file URLs are already safe and
+// pass through untouched.
+- (NSURL *)previewSafeBaseURL:(NSURL *)baseURL
+{
+    if (!baseURL || !baseURL.isFileURL)
+        return baseURL;
+
+    NSString *path = baseURL.URLByResolvingSymlinksInPath.path;
+    BOOL isDirectory = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path
+                                              isDirectory:&isDirectory])
+        return baseURL;
+    if (isDirectory)
+        return baseURL;
+
+    return [baseURL.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:@".macdown-preview-base"];
 }
 
 #pragma mark - Resource Watcher Delegate (Issue #110)
@@ -1545,8 +2685,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 - (void)resourceWatcherSet:(MPResourceWatcherSet *)set
      didDetectChangeAtPath:(NSString *)path
 {
-    [self.renderer setTimestamp:[[NSDate date] timeIntervalSince1970]
-               forResourcePath:path];
+    [self.renderer bumpTimestampForResourcePath:path];
     [self.renderer render];
 }
 
@@ -1573,8 +2712,107 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     _scrollOwner = MPScrollOwnerEditor;
 }
 
+- (void)undoManagerWillUndoOrRedo:(NSNotification *)notification
+{
+    self.editor.editable = YES;
+
+    // An undo or redo that raises ends without its "did" notification.
+    // Restore at the end of the event as well, so a hidden editor is not
+    // left editable past it.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf undoManagerDidUndoOrRedo:nil];
+    });
+}
+
+- (void)undoManagerDidUndoOrRedo:(NSNotification *)notification
+{
+    self.editor.editable = self.editorVisible;
+}
+
+// Issue #452: When the editor has a non-empty selection, show the selection's
+// word/character/character-no-spaces counts in the count widget; otherwise
+// revert to the document-wide totals.
+- (void)editorSelectionDidChange:(NSNotification *)notification
+{
+    // When Sync Panes is on, moving the cursor (click or arrow keys) refines the
+    // preview's scroll position to follow it, on top of the usual viewport-based
+    // sync. Runs independently of the word-count display preference below, since
+    // it is unrelated to that gate.
+    //
+    // Deferred to the end of the turn: when typing, NSTextView posts this
+    // notification before -editorTextDidChange:, which claims Editor ownership.
+    // Checking ownership here would still see Neither and scroll the preview on
+    // every keystroke.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MPDocument *strongSelf = weakSelf;
+        if (strongSelf.preferences.editorSyncScrolling
+            && strongSelf->_scrollOwner == MPScrollOwnerNeither)
+        {
+            [strongSelf syncScrollersToCursor];
+        }
+    });
+
+    if (!self.preferences.editorShowWordCount)
+        return;
+
+    // No editor yet (e.g. before the nib loads): nothing is selected.
+    if (!self.editor)
+    {
+        [self refreshDocumentWordCountTitles];
+        return;
+    }
+
+    NSString *string = self.editor.string;
+    NSRange selection = self.editor.selectedRange;
+
+    // Empty selection (caret only), or a stale range during a rapid
+    // edit-and-select race: fall back to document totals.
+    if (selection.length == 0
+            || NSMaxRange(selection) > string.length)
+    {
+        [self refreshDocumentWordCountTitles];
+        return;
+    }
+
+    NSString *selected = [string substringWithRange:selection];
+    DOMNodeTextCount count = MPTextCountForString(selected);
+
+    self.showingSelectionCount = YES;
+    [self applyWordsTitle:count.words selected:YES];
+    [self applyCharactersTitle:count.characters selected:YES];
+    [self applyCharactersNoSpacesTitle:count.characterWithoutSpaces
+                              selected:YES];
+}
+
+// Issue #452: Restore the document-wide totals to the count widget titles.
+- (void)refreshDocumentWordCountTitles
+{
+    self.showingSelectionCount = NO;
+    [self applyWordsTitle:self.totalWords selected:NO];
+    [self applyCharactersTitle:self.totalCharacters selected:NO];
+    [self applyCharactersNoSpacesTitle:self.totalCharactersNoSpaces
+                              selected:NO];
+}
+
 - (void)userDefaultsDidChange:(NSNotification *)notification
 {
+    // Issue #441: NSUserDefaultsDidChangeNotification fires for every defaults
+    // change, so detect a genuine Sync Panes transition by comparing against the
+    // last observed value. On a real toggle, settle the panes (disable) or re-sync
+    // them immediately (enable) so the new mode takes effect without requiring a
+    // document reopen. Always refresh the cached value, even for unrelated changes.
+    BOOL nowSync = self.preferences.editorSyncScrolling;
+    if (nowSync != self.lastKnownSyncScrolling)
+    {
+        self.lastKnownSyncScrolling = nowSync;
+        if (nowSync)
+            [self handleSyncScrollingEnabled];
+        else
+            [self handleSyncScrollingDisabled];
+    }
+
     MPRenderer *renderer = self.renderer;
 
     // Force update if we're switching from manual to auto, or renderer settings
@@ -1591,6 +2829,44 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         [renderer parseIfPreferencesChanged];
         [renderer renderIfPreferencesChanged];
     }
+}
+
+// Issue #441: The user turned Sync Panes ON mid-session. Re-sync immediately,
+// Editor-authoritative (the Preview moves to match the editor's current position),
+// then return to the quiescent state so subsequent scrolls sync in either direction.
+// Mirrors the editor-reveal sync in setSplitViewDividerLocation:, but forward.
+- (void)handleSyncScrollingEnabled
+{
+    if (!self.renderer)
+        return;                              // Headless / nib not yet loaded.
+    if (_scrollOwner != MPScrollOwnerNeither)
+        return;                              // Don't fight an in-progress live scroll.
+
+    // Claiming editor ownership suppresses the synchronous previewBoundsDidChange:
+    // fired by the bounds write inside syncScrollers (it is gated on == Preview).
+    _scrollOwner = MPScrollOwnerEditor;
+    [self updateHeaderLocations];
+    [self syncScrollers];
+    _scrollOwner = MPScrollOwnerNeither;
+}
+
+// Issue #441: The user turned Sync Panes OFF mid-session. Make the panes fully
+// independent immediately, preserving their current positions (no jump). The bug
+// was that a stale, editor-derived lastPreviewScrollTop — last written while sync
+// was ON — kept getting restored on the full-reload completion path, yanking the
+// Preview toward the editor each time the user typed. Resetting ownership prevents
+// any lingering Editor ownership from suppressing the user's own preview scrolls,
+// and recapturing the Preview's actual position makes the restore a visual no-op.
+- (void)handleSyncScrollingDisabled
+{
+    // Unlike handleSyncScrollingEnabled, which defers when a live scroll owns the
+    // panes, disabling resets ownership unconditionally: the goal is immediate
+    // independence. If a preview drag is somehow in flight, didEndPreviewLiveScroll:
+    // re-checks the (now false) preference before reverse-syncing, so this is safe.
+    _scrollOwner = MPScrollOwnerNeither;
+    if (self.preview.enclosingScrollView)
+        self.lastPreviewScrollTop =
+            NSMinY(self.preview.enclosingScrollView.contentView.bounds);
 }
 
 - (void)editorFrameDidChange:(NSNotification *)notification
@@ -1738,6 +3014,22 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     }
     else if (object == [NSUserDefaults standardUserDefaults])
     {
+        // Issue #760: CFPrefs can deliver this on AppKit's event thread.
+        if (!NSThread.isMainThread)
+        {
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf observeValueForKeyPath:keyPath ofObject:object
+                                          change:change context:context];
+            });
+            return;
+        }
+        // Document zoom is shared by every open window and drives both panes.
+        if ([keyPath isEqualToString:@"documentZoomLevel"])
+        {
+            [self applyCurrentZoom];
+            return;
+        }
         if (self.highlighter.isActive)
             [self setupEditor:keyPath];
         [self redrawDivider];
@@ -1801,6 +3093,14 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (IBAction)exportPdf:(id)sender
 {
+    // Issue #504: The single-slot stash can only hold one in-flight export's
+    // destination URL. If it is already set, a previous export's save panel
+    // or print/write hasn't completed yet (document:didPrint:context: clears
+    // it in @finally); starting a second export here would clobber the stash
+    // and corrupt both exports' post-processing. Make it a safe no-op.
+    if (self.pdfExportURL)
+        return;
+
     NSSavePanel *panel = [NSSavePanel savePanel];
     panel.allowedFileTypes = @[@"pdf"];
     if (self.presumedFileName)
@@ -1815,6 +3115,11 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         if (result != NSFileHandlingPanelOKButton)
             return;
 
+        // Issue #504: Stash the destination URL so -document:didPrint:context:
+        // knows this print completion is a save-to-PDF export and which file
+        // to post-process with clickable internal anchor links.
+        self.pdfExportURL = panel.URL;
+
         // Issue #16: printDocumentWithSettings: already handles render deferral
         NSDictionary *settings = @{
             NSPrintJobDisposition: NSPrintSaveJob,
@@ -1823,6 +3128,133 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         [self printDocumentWithSettings:settings showPrintPanel:NO delegate:nil
                        didPrintSelector:NULL contextInfo:NULL];
     }];
+}
+
+// Issue #504: Read the anchor-link model (links needing destinations, and the
+// headings that can serve as destinations) from the live preview DOM, using
+// the same evaluateScript: bridge already proven by -updateHeaderLocations
+// (Issue #436) — not -stringByEvaluatingJavaScriptFromString:, which swallows
+// JS errors. Main-thread only; never dispatches. Returns NO (leaving the
+// exported PDF un-annotated) on any failure to read or parse the model.
+- (BOOL)readAnchorLinks:(NSArray<MPPDFAnchorLink *> **)outLinks
+               headings:(NSArray<MPPDFAnchorHeading *> **)outHeadings
+{
+    JSContext *ctx = self.preview.mainFrame.javaScriptContext;
+    if (!ctx)
+        return NO;
+
+    JSValue *result = [ctx evaluateScript:kMPAnchorModelJS];
+    if (![result isObject])
+        return NO;
+
+    NSArray *linkDicts = [result[@"links"] toArray];
+    NSArray *headDicts = [result[@"headings"] toArray];
+    if (![linkDicts isKindOfClass:[NSArray class]] ||
+        ![headDicts isKindOfClass:[NSArray class]])
+        return NO;
+
+    NSMutableArray<MPPDFAnchorLink *> *links = [NSMutableArray array];
+    for (NSDictionary *dict in linkDicts)
+    {
+        if (![dict isKindOfClass:[NSDictionary class]])
+            continue;
+        NSString *linkText = dict[@"linkText"];
+        NSString *targetSlug = dict[@"targetSlug"];
+        if (![linkText isKindOfClass:[NSString class]] || linkText.length == 0)
+            continue;
+        if (![targetSlug isKindOfClass:[NSString class]] || targetSlug.length == 0)
+            continue;
+        [links addObject:[MPPDFAnchorLink linkWithText:linkText slug:targetSlug]];
+    }
+
+    NSMutableArray<MPPDFAnchorHeading *> *headings = [NSMutableArray array];
+    for (NSDictionary *dict in headDicts)
+    {
+        if (![dict isKindOfClass:[NSDictionary class]])
+            continue;
+        NSString *slug = dict[@"slug"];
+        NSString *headingText = dict[@"headingText"];
+        if (![slug isKindOfClass:[NSString class]] || slug.length == 0)
+            continue;
+        if (![headingText isKindOfClass:[NSString class]] || headingText.length == 0)
+            continue;
+        [headings addObject:[MPPDFAnchorHeading headingWithSlug:slug text:headingText]];
+    }
+
+    if (outLinks)
+        *outLinks = links;
+    if (outHeadings)
+        *outHeadings = headings;
+    return YES;
+}
+
+// Issue #504: Best-effort post-processing of a just-exported PDF: read the
+// anchor-link model from the (still-loaded) preview DOM and inject clickable
+// internal-link annotations into the written file. The export has already
+// succeeded by the time this runs, so any failure here is silently logged —
+// never surfaced to the user — and leaves the exported PDF exactly as
+// written. Write-back is atomic: annotate a sibling temp copy, then swap it
+// in, so a crash or error mid-write can never corrupt the exported file.
+- (void)postProcessExportedPDFAtURL:(NSURL *)url
+{
+    @try {
+        NSArray<MPPDFAnchorLink *> *links = nil;
+        NSArray<MPPDFAnchorHeading *> *headings = nil;
+        if (![self readAnchorLinks:&links headings:&headings])
+            return;
+        if (links.count == 0)
+            return;
+
+        PDFDocument *pdf = [[PDFDocument alloc] initWithURL:url];
+        if (!pdf)
+        {
+            // Issue #504: Reopening the just-exported PDF failed; leave the
+            // valid, un-annotated export in place.
+            NSLog(@"[Issue #504] PDF anchor post-processing failed: "
+                  @"could not reopen exported PDF at %@", url);
+            return;
+        }
+
+        NSUInteger added = [MPPDFAnchorInjector injectLinksIntoDocument:pdf
+                                                                    links:links
+                                                                 headings:headings];
+        if (added == 0)
+            return;
+
+        NSString *tmpName =
+            [[NSUUID UUID].UUIDString stringByAppendingPathExtension:@"pdf"];
+        NSURL *tmpURL = [url.URLByDeletingLastPathComponent
+                             URLByAppendingPathComponent:tmpName];
+        if (![pdf writeToURL:tmpURL])
+        {
+            // Issue #504: Failed to write the annotated copy; clean up any
+            // partial temp file and leave the original export untouched.
+            NSLog(@"[Issue #504] PDF anchor post-processing failed: "
+                  @"could not write annotated copy to %@", tmpURL);
+            [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:NULL];
+            return;
+        }
+
+        NSError *replaceError = nil;
+        BOOL replaced = [[NSFileManager defaultManager] replaceItemAtURL:url
+                                                            withItemAtURL:tmpURL
+                                                           backupItemName:nil
+                                                                  options:0
+                                                         resultingItemURL:NULL
+                                                                    error:&replaceError];
+        if (!replaced)
+        {
+            // Issue #504: The atomic swap failed; the original export is
+            // untouched, but the temp copy is now an orphaned stray file.
+            NSLog(@"[Issue #504] PDF anchor post-processing failed: "
+                  @"could not replace %@ with annotated copy: %@",
+                  url, replaceError);
+            [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:NULL];
+        }
+    }
+    @catch (NSException *ex) {
+        NSLog(@"[Issue #504] PDF anchor post-processing failed: %@", ex);
+    }
 }
 
 - (IBAction)convertToH1:(id)sender
@@ -1882,7 +3314,11 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (IBAction)toggleUnderline:(id)sender
 {
-    [self.editor toggleForMarkupPrefix:@"_" suffix:@"_"];
+    // Underscores mean emphasis unless Hoedown's underline extension is enabled.
+    if (self.preferences.extensionUnderline)
+        [self.editor toggleForMarkupPrefix:@"_" suffix:@"_"];
+    else
+        [self.editor toggleForMarkupPrefix:@"<u>" suffix:@"</u>"];
 }
 
 - (IBAction)toggleHighlight:(id)sender
@@ -1935,20 +3371,139 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     self.editor.selectedRange = selectedRange;
 }
 
+/**
+ * Issue #278: Compute how to insert a fixed 3-column Markdown table into
+ * `content` at `selectedRange`.
+ *
+ * The table is always emitted as its own block, separated from surrounding
+ * content by exactly one blank line above and below (Markdown requires a blank
+ * line around a table for it to be recognized). When the selection is empty,
+ * the insertion point is snapped to the end of the current line first, so a
+ * table never splits a line and a *repeated* insert never lands inside a
+ * previously inserted table cell (the nesting/corruption reported against
+ * rc.1). When the selection is non-empty it is replaced, preserving the prior
+ * "replace selection" behavior.
+ *
+ * Returns the string to insert; `outReplacementRange` receives the (possibly
+ * snapped) range in `content` to replace; `outCaretLocation` receives the
+ * absolute caret location, which lands inside the first body cell so the user
+ * can start typing immediately.
+ *
+ * Pure function: no view, layout, or DOM dependencies, so it is unit-testable
+ * headless.
+ */
++ (NSString *)tableInsertionForContent:(NSString *)content
+                         selectedRange:(NSRange)selectedRange
+                      replacementRange:(NSRange *)outReplacementRange
+                         caretLocation:(NSUInteger *)outCaretLocation
+{
+    static NSString *const core = @"| Column 1 | Column 2 | Column 3 |\n"
+                                  @"| --- | --- | --- |\n"
+                                  @"|  |  |  |";
+    NSUInteger caretOffsetInCore = [core rangeOfString:@"|  |"].location + 2;
+
+    if (content == nil)
+        content = @"";
+    NSUInteger length = content.length;
+
+    // Defensively clamp the incoming range to the content bounds.
+    NSUInteger start = selectedRange.location > length ? length
+                                                       : selectedRange.location;
+    NSUInteger end = NSMaxRange(selectedRange) > length ? length
+                                                        : NSMaxRange(selectedRange);
+    if (end < start)
+        end = start;
+
+    // Empty selection (a caret): if the caret sits in the middle of a line,
+    // snap it to the end of that line so the table is emitted as its own block
+    // and never lands inside an existing table cell (the repeated-insert
+    // corruption). A caret already at the start of a line is left alone, so the
+    // table is inserted there rather than after the line.
+    if (start == end)
+    {
+        BOOL atLineStart = (start == 0)
+                           || [content characterAtIndex:start - 1] == '\n';
+        if (!atLineStart)
+        {
+            while (end < length && [content characterAtIndex:end] != '\n')
+                end++;
+            start = end;
+        }
+    }
+
+    // Count blank-line padding that already exists around the insertion point so
+    // we add exactly one blank line of separation on each side.
+    NSUInteger leadingExisting = 0;
+    for (NSUInteger i = start; i > 0 && [content characterAtIndex:i - 1] == '\n'; i--)
+        leadingExisting++;
+    NSUInteger trailingExisting = 0;
+    for (NSUInteger i = end; i < length && [content characterAtIndex:i] == '\n'; i++)
+        trailingExisting++;
+
+    NSUInteger leadingNeeded = (start == 0 || leadingExisting >= 2)
+                                   ? 0 : 2 - leadingExisting;
+    NSUInteger trailingNeeded = (end == length) ? 1
+                                : (trailingExisting >= 2 ? 0 : 2 - trailingExisting);
+
+    NSMutableString *result = [NSMutableString string];
+    for (NSUInteger i = 0; i < leadingNeeded; i++)
+        [result appendString:@"\n"];
+    NSUInteger caretWithinResult = result.length + caretOffsetInCore;
+    [result appendString:core];
+    for (NSUInteger i = 0; i < trailingNeeded; i++)
+        [result appendString:@"\n"];
+
+    if (outReplacementRange)
+        *outReplacementRange = NSMakeRange(start, end - start);
+    if (outCaretLocation)
+        *outCaretLocation = start + caretWithinResult;
+    return result;
+}
+
+- (IBAction)insertTable:(id)sender
+{
+    [self.editor commitMarkedText];
+    NSString *content = self.editor.string ?: @"";
+    NSRange replacementRange = NSMakeRange(0, 0);
+    NSUInteger caretLocation = 0;
+    NSString *inserted =
+        [MPDocument tableInsertionForContent:content
+                               selectedRange:self.editor.selectedRange
+                            replacementRange:&replacementRange
+                               caretLocation:&caretLocation];
+
+    // Use the standard undoable mutation sequence rather than
+    // insertText:replacementRange:. The latter is an NSTextInputClient callback
+    // whose behavior depends on which pane is first responder, which is why the
+    // toolbar button (whose target is the document) failed when the editor pane
+    // had focus. shouldChangeTextInRange:/replaceCharactersInRange:/didChangeText
+    // mutates the text storage directly regardless of first responder, registers
+    // a single undo step, and fires NSTextDidChangeNotification so the
+    // highlighter re-parses.
+    if (![self.editor shouldChangeTextInRange:replacementRange
+                            replacementString:inserted])
+        return;
+    [self.editor.textStorage replaceCharactersInRange:replacementRange
+                                           withString:inserted];
+    [self.editor didChangeText];
+    self.editor.selectedRange = NSMakeRange(caretLocation, 0);
+    [self.editor scrollRangeToVisible:self.editor.selectedRange];
+}
+
 - (IBAction)toggleOrderedList:(id)sender
 {
-    [self.editor toggleBlockWithPattern:@"^[0-9]+ \\S" prefix:@"1. "];
+    [self.editor toggleBlockWithPattern:@"^[0-9]+\\.[ \\t]" prefix:@"1. "];
 }
 
 - (IBAction)toggleUnorderedList:(id)sender
 {
     NSString *marker = self.preferences.editorUnorderedListMarker;
-    [self.editor toggleBlockWithPattern:@"^[\\*\\+-] \\S" prefix:marker];
+    [self.editor toggleBlockWithPattern:@"^[\\*\\+-][ \\t]" prefix:marker];
 }
 
 - (IBAction)toggleBlockquote:(id)sender
 {
-    [self.editor toggleBlockWithPattern:@"^> \\S" prefix:@"> "];
+    [self.editor toggleBlockWithPattern:@"^>[ \\t]" prefix:@"> "];
 }
 
 - (IBAction)indent:(id)sender
@@ -1966,6 +3521,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (IBAction)insertNewParagraph:(id)sender
 {
+    [self.editor commitMarkedText];
     NSRange range = self.editor.selectedRange;
     NSUInteger location = range.location;
     NSUInteger length = range.length;
@@ -1979,7 +3535,12 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     if (location == newlineBefore + 1 && location == newlineAfter)
         [self.editor insertNewline:self];
     else
-        [self.editor insertText:@"\n\n"];
+        // NSMakeRange(NSNotFound, 0) is Apple's documented sentinel for
+        // -insertText:replacementRange: meaning "use the current selection,
+        // or the marked (IME composition) range if there is one" -- the
+        // same behavior the deprecated 1-arg -insertText: had.
+        [self.editor insertText:@"\n\n"
+               replacementRange:NSMakeRange(NSNotFound, 0)];
 }
 
 - (IBAction)setEditorOneQuarter:(id)sender
@@ -2009,7 +3570,22 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 
 - (IBAction)toggleEditorPane:(id)sender
 {
+    BOOL wasVisible = self.editorVisible;
     [self toggleSplitterCollapsingEditorPane:YES];
+    if (self.editorVisible != wasVisible)
+        self.preferences.editorStartInPreviewMode = !self.editorVisible;
+}
+
+- (IBAction)toggleAutoSave:(id)sender
+{
+    self.preferences.editorAutoSave = !self.preferences.editorAutoSave;
+    [self.preferences synchronize];
+}
+
+- (IBAction)toggleInvisibleCharacters:(id)sender
+{
+    self.preferences.editorShowsInvisibleCharacters =
+        !self.preferences.editorShowsInvisibleCharacters;
 }
 
 - (IBAction)render:(id)sender
@@ -2033,11 +3609,27 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     // re-read from disk instead of served from the in-memory cache.
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
 
-    // Issue #318: Reset cached names so renderer:didProduceHTMLOutput:
-    // sees a "change" (nil != currentPref) and takes the full HTML reload
-    // path instead of body-only DOM replacement.
-    self.currentStyleName = nil;
-    self.currentHighlightingThemeName = nil;
+    // Issue #318: Bump a cache-busting version stamp on the active style and
+    // highlighting-theme CSS files. The legacy WebView serves CSS from its own
+    // by-URL resource cache, which removeAllCachedResponses does not clear, so
+    // a full reload of the same file:// URL still yields stale CSS. Stamping
+    // the file paths gives the <link> tags a fresh "?t=" query (applied in
+    // MPRenderer.render), which the WebView has not cached. This is the same
+    // trick used for edited local images (issue #110), and it also forces a
+    // refresh even when no file-watcher change event preceded the reload.
+    NSString *stylePath = MPStylePathForName(self.preferences.htmlStyleName);
+    if (stylePath)
+        [self.renderer bumpTimestampForResourcePath:stylePath];
+    NSString *themePath =
+        MPHighlightingThemeURLForName(
+            self.preferences.htmlHighlightingThemeName).path;
+    if (themePath)
+        [self.renderer bumpTimestampForResourcePath:themePath];
+
+    // Issue #318: Reset the cached resource signature so
+    // renderer:didProduceHTMLOutput: sees a change and takes the full HTML
+    // reload path instead of body-only DOM replacement.
+    self.currentPreviewResourceHTML = nil;
 }
 
 /**
@@ -2091,6 +3683,53 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     }
 }
 
+/**
+ * Invokes the queued render completion handlers once the loaded preview has
+ * nothing left to typeset. Called when the main frame finishes loading.
+ */
+- (void)invokeRenderCompletionHandlersAfterTypesetting
+{
+    if (!self.renderCompletionHandlers.count)
+        return;
+    if (!self.preferences.htmlMathJax)
+    {
+        [self invokeRenderCompletionHandlers];
+        return;
+    }
+
+    // MathJax typesets after the page has loaded. Its queue runs the callback
+    // once that is done, or at once when it is idle. A page without MathJax
+    // has nothing to wait for.
+    __weak MPDocument *weakSelf = self;
+    JSContext *context = self.preview.mainFrame.javaScriptContext;
+    context[@"window"][@"__macdownRenderDone"] = ^{
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            [weakSelf invokeRenderCompletionHandlers];
+        }];
+    };
+    [context evaluateScript:
+        @"(function(){"
+        @"  var done = window.__macdownRenderDone;"
+        @"  delete window.__macdownRenderDone;"
+        @"  if(window.MathJax&&MathJax.Hub){"
+        @"    MathJax.Hub.Queue(function(){done();});"
+        @"  } else {"
+        @"    done();"
+        @"  }"
+        @"})();"];
+}
+
+// Issue #649: the preview is not rendered while it is collapsed, so render it
+// when it comes back, including by a divider drag.
+- (void)renderIfPreviewBecameVisible
+{
+    BOOL visible = self.previewVisible;
+    if (visible && !self.previewVisibleAtLastResize
+            && !self.preferences.markdownManualRender)
+        [self.renderer parseAndRenderNow];
+    self.previewVisibleAtLastResize = visible;
+}
+
 - (void)toggleSplitterCollapsingEditorPane:(BOOL)forEditorPane
 {
     BOOL isVisible = forEditorPane ? self.editorVisible : self.previewVisible;
@@ -2120,9 +3759,9 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     }
     else
     {
-        // We have an inconsistency here, let's just go back to 0.5,
-        // otherwise nothing will happen
-        if (self.previousSplitRatio < 0.0)
+        // Issue #649: with no saved ratio, or one that would bring the pane
+        // back as a sliver, restore an even split.
+        if (self.previousSplitRatio < 0.1 || self.previousSplitRatio > 0.9)
             self.previousSplitRatio = 0.5;
 
         [self setSplitViewDividerLocation:self.previousSplitRatio];
@@ -2158,9 +3797,9 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
             || [changedKey isEqualToString:@"htmlMathJax"]
             || [changedKey isEqualToString:@"htmlMathJaxInlineDollar"])
     {
-        int extensions = pmh_EXT_NOTES;
+        int extensions = pmh_EXT_NONE;
         if (self.preferences.extensionFootnotes)
-            extensions = pmh_EXT_NONE;
+            extensions |= pmh_EXT_NOTES;
         if (self.preferences.htmlMathJax && self.preferences.htmlMathJaxInlineDollar)
             extensions |= pmh_EXT_MATH;
         self.highlighter.extensions = extensions;
@@ -2181,32 +3820,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
             || [changedKey isEqualToString:@"editorDarkStyleName"]
             || [changedKey isEqualToString:@"editorLineSpacing"])
     {
-        NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
-        style.lineSpacing = self.preferences.editorLineSpacing;
-
-        // Configure tab stops to match 4-space tab width (fixes #195)
-        NSFont *font = [self.preferences.editorBaseFont copy];
-        if (font)
-        {
-            NSDictionary *attrs = @{NSFontAttributeName: font};
-            CGFloat spaceWidth = [@" " sizeWithAttributes:attrs].width;
-            CGFloat tabInterval = spaceWidth * 4;
-
-            NSMutableArray *tabStops = [NSMutableArray array];
-            for (NSInteger i = 1; i <= 100; i++)
-            {
-                NSTextTab *tab = [[NSTextTab alloc]
-                    initWithTextAlignment:NSTextAlignmentLeft
-                                 location:tabInterval * i
-                                  options:@{}];
-                [tabStops addObject:tab];
-            }
-            style.tabStops = tabStops;
-        }
-
-        self.editor.defaultParagraphStyle = [style copy];
-        if (font)
-            self.editor.font = font;
+        [self applyEditorFontAndParagraphStyle];
         self.editor.textColor = nil;
         self.editor.backgroundColor = [NSColor clearColor];
         self.highlighter.styles = nil;
@@ -2250,6 +3864,8 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         {
             self.wordCountWidget.hidden = YES;
             self.editorPaddingBottom.constant = 0.0;
+            // Issue #452: Reset selection mode so re-enabling starts on totals.
+            self.showingSelectionCount = NO;
         }
     }
 
@@ -2263,6 +3879,12 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         if (contentRect.size.width < minSize.width)
             contentRect.size.width = minSize.width;
         self.editor.frame = contentRect;
+    }
+
+    if (!changedKey || [changedKey isEqualToString:@"editorShowsInvisibleCharacters"])
+    {
+        self.editor.layoutManager.showsInvisibleCharacters =
+            self.preferences.editorShowsInvisibleCharacters;
     }
 
     if (!changedKey)
@@ -2291,6 +3913,9 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
             [self.splitView swapViews];
             if (!self.previewVisible && self.previousSplitRatio >= 0.0)
                 self.previousSplitRatio = 1.0 - self.previousSplitRatio;
+            if (self.lastNonCollapsedRatio > 0.0
+                    && self.lastNonCollapsedRatio < 1.0)
+                self.lastNonCollapsedRatio = 1.0 - self.lastNonCollapsedRatio;
 
             // Need to queue this or the views won't be initialised correctly.
             // Don't really know why, but this works.
@@ -2346,30 +3971,102 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     }
 }
 
+- (CGFloat)previewScale
+{
+    if (self.preferences.previewZoomRelativeToBaseFontSize)
+    {
+        CGFloat fontSize = self.preferences.editorBaseFontSize;
+        if (fontSize > 0.0)
+        {
+            static const CGFloat defaultSize = 14.0;
+            return (fontSize / defaultSize) * self.zoomMultiplier;
+        }
+    }
+    return self.zoomMultiplier;
+}
+
+- (CGFloat)zoomMultiplier
+{
+    CGFloat level = self.preferences.documentZoomLevel;
+    return level > 0.0 ? level : 1.0;
+}
+
+- (void)setZoomMultiplier:(CGFloat)zoomMultiplier
+{
+    self.preferences.documentZoomLevel =
+        MIN(MAX(zoomMultiplier, kMPMinZoom), kMPMaxZoom);
+}
+
 - (void)scaleWebview
 {
-    if (!self.preferences.previewZoomRelativeToBaseFontSize)
+    if (!self.preview)
         return;
 
-    CGFloat fontSize = self.preferences.editorBaseFontSize;
-    if (fontSize <= 0.0)
-        return;
+    CGFloat scale = [self previewScale];
+    [self.preview setPageSizeMultiplier:(float)scale];
+}
 
-    static const CGFloat defaultSize = 14.0;
-    CGFloat scale = fontSize / defaultSize;
-    
-#if 0
-    // Sadly, this doesn’t work correctly.
-    // It looks fine, but selections are offset relative to the mouse cursor.
-    NSScrollView *previewScrollView =
-    self.preview.mainFrame.frameView.documentView.enclosingScrollView;
-    NSClipView *previewContentView = previewScrollView.contentView;
-    [previewContentView scaleUnitSquareToSize:NSMakeSize(scale, scale)];
-    [previewContentView setNeedsDisplay:YES];
-#else
-    // Warning: this is private webkit API and NOT App Store-safe!
-    [self.preview setPageSizeMultiplier:scale];
-#endif
+- (NSFont *)zoomedEditorFont
+{
+    NSFont *baseFont = self.preferences.editorBaseFont;
+    if (!baseFont)
+        return nil;
+    CGFloat zoomedSize = baseFont.pointSize * self.zoomMultiplier;
+    return [NSFont fontWithDescriptor:baseFont.fontDescriptor size:zoomedSize];
+}
+
+- (void)applyEditorFontAndParagraphStyle
+{
+    NSFont *font = [[self zoomedEditorFont] copy];
+
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.lineSpacing = self.preferences.editorLineSpacing;
+
+    // Configure tab stops to match 4-space tab width (fixes #195)
+    if (font)
+    {
+        NSDictionary *attrs = @{NSFontAttributeName: font};
+        CGFloat spaceWidth = [@" " sizeWithAttributes:attrs].width;
+        CGFloat tabInterval = spaceWidth * 4;
+
+        NSMutableArray *tabStops = [NSMutableArray array];
+        for (NSInteger i = 1; i <= 100; i++)
+        {
+            NSTextTab *tab = [[NSTextTab alloc]
+                initWithTextAlignment:NSTextAlignmentLeft
+                             location:tabInterval * i
+                              options:@{}];
+            [tabStops addObject:tab];
+        }
+        style.tabStops = tabStops;
+    }
+
+    self.editor.defaultParagraphStyle = [style copy];
+    if (font)
+        self.editor.font = font;
+}
+
+- (IBAction)zoomIn:(id)sender
+{
+    [self stepDocumentZoomDirection:+1];
+}
+
+- (IBAction)zoomOut:(id)sender
+{
+    [self stepDocumentZoomDirection:-1];
+}
+
+- (IBAction)resetZoom:(id)sender
+{
+    self.zoomMultiplier = 1.0;
+}
+
+- (void)applyCurrentZoom
+{
+    // Highlighting stores the base font and builds theme fonts from it. Refresh
+    // both caches through the font setup path before the next edit can reapply
+    // the previous zoom. That path also updates the preview scale.
+    [self setupEditor:@"editorBaseFontInfo"];
 }
 
 /**
@@ -2413,8 +4110,6 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
  */
 -(void) updateHeaderLocations
 {
-    NSMutableArray<NSNumber *> *locations = [NSMutableArray array];
-
     // Load JavaScript from resource file for better maintainability
     static NSString *script = nil;
     static dispatch_once_t onceToken;
@@ -2425,157 +4120,411 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
         }
     });
 
-    // Issue #342 (Bug B): JS now returns document-absolute coordinates via
-    // window.scrollY + rect.top. No ObjC-side offset correction is needed.
+    // Preview side. Issue #436: the JS now returns {ys, kinds} instead of a bare array.
+    // ys are document-absolute (window.scrollY + rect.top, Issue #342 Bug B); kinds tag
+    // each reference point (0 = image, 1-6 = header level) so the two sequences can be
+    // aligned rather than blindly cross-indexed by position.
     if (script) {
-        _webViewHeaderLocations = [[self.preview.mainFrame.javaScriptContext evaluateScript:script] toArray];
+        JSValue *result = [self.preview.mainFrame.javaScriptContext evaluateScript:script];
+        NSArray<NSNumber *> *ys = [result[@"ys"] toArray];
+        NSArray<NSNumber *> *kinds = [result[@"kinds"] toArray];
+        _webViewHeaderLocations = ys ?: @[];
+        _webViewHeaderTypes = kinds ?: @[];
     } else {
         _webViewHeaderLocations = @[];
+        _webViewHeaderTypes = @[];
     }
 
+    // Editor side. Issue #436: which lines are reference points (and their kinds) is now
+    // a pure function, +editorReferenceKindsForMarkdown:outLineNumbers:, so it can be unit
+    // tested headless. Here we only translate those line numbers into vertical positions
+    // via the layout manager. In headless tests self.editor is nil and the geometry
+    // collapses to 0 (harmless — the classifier is exercised directly in unit tests).
+    NSString *editorString = self.editor.string ?: @"";
+    NSArray<NSNumber *> *lineNumbers = nil;
+    _editorHeaderTypes = [MPDocument editorReferenceKindsForMarkdown:editorString
+                                                      outLineNumbers:&lineNumbers];
 
-
-    // Next, cache the locations of all of the reference nodes in the editor view.
-    NSInteger characterCount = 0;
+    NSArray<NSString *> *documentLines = [editorString componentsSeparatedByString:@"\n"];
+    NSUInteger lineCount = documentLines.count;
     NSLayoutManager *layoutManager = [self.editor layoutManager];
-    NSArray<NSString *> *documentLines = [self.editor.string componentsSeparatedByString:@"\n"];
-    [locations removeAllObjects];
+    NSTextContainer *textContainer = [self.editor textContainer];
 
-    // Cache regex patterns for markdown headers and images.
-    // Only handle images that are not inline with other text/images.
-    static NSRegularExpression *dashRegex = nil;
-    static NSRegularExpression *headerRegex = nil;
-    static NSRegularExpression *imgRegex = nil;
-    static NSRegularExpression *imgRefRegex = nil;
-    static NSRegularExpression *hrRegex = nil;
-    static dispatch_once_t regexOnceToken;
-    dispatch_once(&regexOnceToken, ^{
-        // Match setext-style headers (underlined with dashes).
-        // Matches one or more dashes on a line by itself.
-        // Used with previousLineHadContent to distinguish from horizontal rules.
-        dashRegex = [NSRegularExpression regularExpressionWithPattern:@"^([-]+)$" options:0 error:NULL];
+    // Precompute the character offset at the start of each line so a line number maps to
+    // its glyph range without rescanning the whole string.
+    NSMutableArray<NSNumber *> *lineStartOffsets = [NSMutableArray arrayWithCapacity:lineCount];
+    NSUInteger runningOffset = 0;
+    for (NSString *line in documentLines) {
+        [lineStartOffsets addObject:@(runningOffset)];
+        runningOffset += line.length + 1;  // +1 for the '\n' separator
+    }
 
-        // Match ATX-style headers (# Header, ## Header, etc.)
-        headerRegex = [NSRegularExpression regularExpressionWithPattern:@"^(#+)\\s" options:0 error:NULL];
-
-        // Match basic inline image syntax: ![alt](url)
-        imgRegex = [NSRegularExpression regularExpressionWithPattern:@"^!\\[[^\\]]*\\]\\([^)]*\\)$" options:0 error:NULL];
-
-        // Match reference-style image syntax: ![alt][ref]
-        imgRefRegex = [NSRegularExpression regularExpressionWithPattern:@"^!\\[[^\\]]*\\]\\[[^\\]]*\\]$" options:0 error:NULL];
-
-        // Match horizontal rules per CommonMark specification:
-        // - Requires 3+ matching characters: -, *, or _
-        // - Allows 0-3 leading spaces (4+ spaces = code block)
-        // - Allows optional spaces between characters
-        // - All non-whitespace characters must be identical
-        // Examples that match: ---, ***, ___, - - -, * * *, _ _ _,    ---
-        // Examples that don't: --, **, __, -*-,  ----a,     --- (4+ leading spaces)
-        hrRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}(([-][ ]*){3,}|([*][ ]*){3,}|([_][ ]*){3,})$" options:0 error:NULL];
-    });
-
-    // Track whether previous line had content (non-empty, non-dash-only).
-    // This flag is essential for distinguishing between:
-    //   - Setext headers (content line followed by dashes): Text\n---
-    //   - Horizontal rules (dashes without preceding content): \n---
-    //
-    // The distinction works as follows:
-    //   1. If previous line had content AND current line is dashes AND not an HR
-    //      → It's a setext header underline
-    //   2. If no previous content OR current line matches HR pattern
-    //      → It's a horizontal rule (or standalone dashes)
-    BOOL previousLineHadContent = NO;
-
-    // We start by splitting our document into lines, and then searching
-    // line by line for headers or images.
-    for (NSInteger lineNumber = 0; lineNumber < [documentLines count]; lineNumber++)
-    {
-        NSString *line = documentLines[lineNumber];
-
-        // Check if line is a horizontal rule (3+ matching characters).
-        // Per CommonMark: 0-3 leading spaces allowed, spaces between characters allowed.
-        BOOL isHorizontalRule = [hrRegex numberOfMatchesInString:line options:0 range:NSMakeRange(0, [line length])] > 0;
-
-        // Check if line is a setext-style header (dashes after content).
-        // A line of dashes is a setext header if:
-        //   1. Previous line had content (text, not dashes)
-        //   2. Current line is all consecutive dashes (matches dashRegex)
-        //
-        // Note: dashRegex pattern ^([-]+)$ only matches consecutive dashes (---, not - - -).
-        // Spaced patterns like "- - -" match hrRegex but not dashRegex, so they're HRs.
-        // This ensures "Text\n---" is a setext header but "\n---" and "- - -" are HRs.
-        BOOL isDashHeader = previousLineHadContent && [dashRegex numberOfMatchesInString:line options:0 range:NSMakeRange(0, [line length])];
-
-        BOOL isImage = ([imgRegex numberOfMatchesInString:line options:0 range:NSMakeRange(0, [line length])] > 0 ||
-                        [imgRefRegex numberOfMatchesInString:line options:0 range:NSMakeRange(0, [line length])] > 0);
-        BOOL isHeader = [headerRegex numberOfMatchesInString:line options:0 range:NSMakeRange(0, [line length])] > 0;
-
-        if (isDashHeader || isImage || isHeader)
-        {
-            // Calculate where this header/image appears vertically in the editor
-            NSRange glyphRange = [layoutManager glyphRangeForCharacterRange:NSMakeRange(characterCount, [line length]) actualCharacterRange:nil];
-            NSRect topRect = [layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:[self.editor textContainer]];
-            CGFloat headerY = NSMidY(topRect);
-
-            // Issue #342 (Bug D): Add all headers unconditionally to keep
-            // _editorHeaderLocations and _webViewHeaderLocations aligned.
-            // The runtime filters in syncScrollers/syncScrollersReverse already
-            // handle end-of-document interpolation.
-            [locations addObject:@(headerY)];
-        }
-
-        // Update previousLineHadContent flag for next iteration.
-        // A line "has content" if:
-        //   1. It's non-empty (has length)
-        //   2. It's not just dashes (not a potential header underline)
-        //
-        // This allows the next line to determine if dashes should be interpreted
-        // as a setext header underline.
-        previousLineHadContent = [line length] && ![dashRegex numberOfMatchesInString:line options:0 range:NSMakeRange(0, [line length])];
-
-        characterCount += [line length] + 1;
+    NSMutableArray<NSNumber *> *locations = [NSMutableArray arrayWithCapacity:lineNumbers.count];
+    for (NSNumber *lineNumberObj in lineNumbers) {
+        NSUInteger lineNumber = lineNumberObj.unsignedIntegerValue;
+        if (lineNumber >= lineCount)
+            continue;
+        NSUInteger charLocation = lineStartOffsets[lineNumber].unsignedIntegerValue;
+        NSUInteger lineLength = documentLines[lineNumber].length;
+        NSRange glyphRange = [layoutManager glyphRangeForCharacterRange:NSMakeRange(charLocation, lineLength)
+                                                   actualCharacterRange:nil];
+        NSRect topRect = [layoutManager boundingRectForGlyphRange:glyphRange inTextContainer:textContainer];
+        [locations addObject:@(NSMidY(topRect))];
     }
 
     _editorHeaderLocations = [locations copy];
 
-    // Gap 5: Validate that editor and preview header arrays are aligned.
-    // Mismatches cause cross-indexing to wrong reference points.
+    // Issue #436 / Gap 5: Align the editor and preview reference-point sequences so
+    // syncScrollers/syncScrollersReverse always cross-index matching points.
     [self validateHeaderLocationAlignment];
 }
 
 /**
- * Validates that _editorHeaderLocations and _webViewHeaderLocations have the
- * same count. When they diverge (e.g. because the editor regex matches headers
- * inside fenced code blocks that the JS DOM query ignores), truncates both to
- * MIN(editorCount, previewCount) so syncScrollers/syncScrollersReverse always
- * cross-index aligned arrays. Trailing unmatched headers are dropped; the sync
- * algorithms interpolate to end-of-document for those sections.
+ * Issue #436: Classifies the reference points (ATX/setext headers, standalone images,
+ * paragraphs, and list items) in a markdown string, returning their kind codes (see
+ * MPReferenceKind) in document order, with the matching source line numbers via
+ * outLineNumbers. This mirrors the DOM detection in updateHeaderLocations.js so the
+ * editor and preview sequences agree:
  *
- * Gap 5: editor regex vs JS DOM divergence.
+ *   - Headers inside fenced code blocks (``` or ~~~) are skipped — the DOM renders them
+ *     as <pre><code>, not <hN>.
+ *   - Setext headers are detected for both '===' (level 1) and '---' (level 2).
+ *   - ATX headers with 7+ hashes are not headers (CommonMark §4.2; Hoedown emits no <hN>),
+ *     so they are treated as ordinary paragraph text.
+ *   - Standalone whole-line images (inline or reference syntax) are kind 0.
+ *   - List item marker lines (unordered: '-'/'*'/'+'; ordered: digits followed by '.'
+ *     or ')') are kind 8, one reference point per marker line — continuation lines of
+ *     a multi-line list item are not additional reference points.
+ *   - The first line of each paragraph (a maximal run of non-blank, non-header,
+ *     non-list-item, non-HR, non-fence lines) is kind 7 — one reference point per
+ *     rendered <p>, matching how Hoedown collapses a contiguous run of text lines into
+ *     a single paragraph. A text line immediately followed by a setext underline is
+ *     NOT also emitted as a paragraph, since it becomes a header instead; committing
+ *     it is deferred via pendingParagraphLine until the following line is examined.
+ *
+ * Pure function: no view, layout, or DOM dependencies, so it is unit-testable headless.
+ */
++ (NSArray<NSNumber *> *)editorReferenceKindsForMarkdown:(NSString *)markdown
+                                          outLineNumbers:(NSArray<NSNumber *> **)outLineNumbers
+{
+    NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *lineNumbers = [NSMutableArray array];
+
+    if (markdown.length == 0) {
+        if (outLineNumbers) *outLineNumbers = lineNumbers;
+        return kinds;
+    }
+
+    static NSRegularExpression *dashRegex = nil;   // setext underline '---' (level 2)
+    static NSRegularExpression *eqRegex = nil;     // setext underline '===' (level 1)
+    static NSRegularExpression *atxRegex = nil;    // ATX header, 0-3 leading spaces
+    static NSRegularExpression *imgRegex = nil;    // ![alt](url)
+    static NSRegularExpression *imgRefRegex = nil; // ![alt][ref]
+    static NSRegularExpression *hrRegex = nil;     // thematic break (-, *, _)
+    static NSRegularExpression *ulRegex = nil;     // unordered list item marker
+    static NSRegularExpression *olRegex = nil;     // ordered list item marker
+    static dispatch_once_t regexOnceToken;
+    dispatch_once(&regexOnceToken, ^{
+        // Setext underlines: 0-3 leading spaces and trailing whitespace are allowed
+        // (CommonMark), matching how the preview DOM renders e.g. "Text\n   ---".
+        dashRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}([-]+)[ \\t]*$" options:0 error:NULL];
+        eqRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}([=]+)[ \\t]*$" options:0 error:NULL];
+        // Capture the leading hashes (0-3 leading spaces allowed); a space must follow.
+        atxRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}(#+)\\s" options:0 error:NULL];
+        imgRegex = [NSRegularExpression regularExpressionWithPattern:@"^!\\[[^\\]]*\\]\\([^)]*\\)$" options:0 error:NULL];
+        imgRefRegex = [NSRegularExpression regularExpressionWithPattern:@"^!\\[[^\\]]*\\]\\[[^\\]]*\\]$" options:0 error:NULL];
+        hrRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}(([-][ ]*){3,}|([*][ ]*){3,}|([_][ ]*){3,})$" options:0 error:NULL];
+        // Bullet marker + required space + content.
+        ulRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}[-*+][ \\t]+\\S" options:0 error:NULL];
+        // Number (1-9 digits) + '.' or ')' + required space + content.
+        olRegex = [NSRegularExpression regularExpressionWithPattern:@"^[ ]{0,3}[0-9]{1,9}[.)][ \\t]+\\S" options:0 error:NULL];
+    });
+
+    NSArray<NSString *> *lines = [markdown componentsSeparatedByString:@"\n"];
+
+    // Setext underlines attach to a *paragraph* line. previousLineHadContent is true only
+    // after ordinary text — not after blanks, headers, HRs, images, list items, or fence
+    // lines — so e.g. "# H\n---" is an ATX header followed by an HR, not a setext header.
+    BOOL previousLineHadContent = NO;
+
+    // The most recently seen paragraph-start line, not yet committed as a reference
+    // point: since a text line immediately followed by a setext underline becomes a
+    // header (not a paragraph), committing a candidate paragraph start is deferred
+    // until the following line is known not to be a setext underline for it.
+    __block BOOL hasPendingParagraphLine = NO;
+    __block NSUInteger pendingParagraphLine = 0;
+
+    // Once a list-item marker line is seen, subsequent non-blank lines are treated as
+    // continuation lines of that same item (not a new paragraph) until a blank line (or
+    // another marker/header/image/HR/fence) ends the run. This keeps a multi-line list
+    // item from spawning a spurious paragraph reference point for its continuation text.
+    BOOL insideListItemContinuation = NO;
+
+    // Fenced-code-block state. CommonMark: a fence opens with 3+ of ` or ~ (0-3 leading
+    // spaces) and closes with a run of the same character at least as long, with nothing
+    // but whitespace after it. A backtick fence's info string may not contain backticks.
+    BOOL insideFence = NO;
+    unichar fenceChar = 0;
+    NSUInteger fenceLength = 0;
+
+    // Commits any pending (tentative) paragraph-start line as a real reference point.
+    // Called whenever the next line turns out NOT to be a setext underline for it.
+    void (^commitPendingParagraph)(void) = ^{
+        if (hasPendingParagraphLine) {
+            [kinds addObject:@(MPReferenceKindParagraph)];
+            [lineNumbers addObject:@(pendingParagraphLine)];
+            hasPendingParagraphLine = NO;
+        }
+    };
+
+    for (NSUInteger lineNumber = 0; lineNumber < lines.count; lineNumber++) {
+        NSString *line = lines[lineNumber];
+        NSRange full = NSMakeRange(0, line.length);
+
+        unichar markerChar = 0;
+        NSUInteger markerLength = 0;
+        BOOL hasTrailingContent = NO;
+        BOOL isFenceMarker = MPScanFenceMarker(line, &markerChar, &markerLength, &hasTrailingContent);
+
+        if (insideFence) {
+            // Inside a fence: only a matching, long-enough, bare closing marker ends it.
+            // Everything here (including the fence lines) is code, never a reference point.
+            commitPendingParagraph();
+            insideListItemContinuation = NO;
+            if (isFenceMarker && markerChar == fenceChar
+                    && markerLength >= fenceLength && !hasTrailingContent) {
+                insideFence = NO;
+            }
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        if (isFenceMarker) {
+            // Opens a fence. The opening line itself is never a reference point.
+            commitPendingParagraph();
+            insideListItemContinuation = NO;
+            insideFence = YES;
+            fenceChar = markerChar;
+            fenceLength = markerLength;
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        // ATX header? Capture the hash run; 7+ hashes is not a header (paragraph text).
+        NSTextCheckingResult *atxMatch = [atxRegex firstMatchInString:line options:0 range:full];
+        if (atxMatch) {
+            NSUInteger hashCount = [atxMatch rangeAtIndex:1].length;
+            if (hashCount >= 1 && hashCount <= 6) {
+                commitPendingParagraph();
+                insideListItemContinuation = NO;
+                [kinds addObject:@((NSInteger)hashCount)];
+                [lineNumbers addObject:@(lineNumber)];
+                previousLineHadContent = NO;
+                continue;
+            }
+            // 7+ hashes: ordinary paragraph text, which can still anchor a setext header.
+            if (!hasPendingParagraphLine && !previousLineHadContent) {
+                hasPendingParagraphLine = YES;
+                pendingParagraphLine = lineNumber;
+            }
+            previousLineHadContent = YES;
+            continue;
+        }
+
+        // Setext underline (only valid directly under a paragraph line). The pending
+        // paragraph line (if any) is the line this underline attaches to; it becomes a
+        // header instead of a paragraph, so drop the pending candidate without committing.
+        if (previousLineHadContent
+                && [eqRegex numberOfMatchesInString:line options:0 range:full] > 0) {
+            hasPendingParagraphLine = NO;
+            insideListItemContinuation = NO;
+            [kinds addObject:@(MPReferenceKindH1)];
+            [lineNumbers addObject:@(lineNumber)];
+            previousLineHadContent = NO;
+            continue;
+        }
+        if (previousLineHadContent
+                && [dashRegex numberOfMatchesInString:line options:0 range:full] > 0) {
+            hasPendingParagraphLine = NO;
+            insideListItemContinuation = NO;
+            [kinds addObject:@(MPReferenceKindH2)];
+            [lineNumbers addObject:@(lineNumber)];
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        // Standalone whole-line image.
+        if ([imgRegex numberOfMatchesInString:line options:0 range:full] > 0
+                || [imgRefRegex numberOfMatchesInString:line options:0 range:full] > 0) {
+            commitPendingParagraph();
+            insideListItemContinuation = NO;
+            [kinds addObject:@(MPReferenceKindImage)];
+            [lineNumbers addObject:@(lineNumber)];
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        // Thematic break: not a reference point, and not paragraph text either.
+        if ([hrRegex numberOfMatchesInString:line options:0 range:full] > 0) {
+            commitPendingParagraph();
+            insideListItemContinuation = NO;
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        // Blank line breaks any setext context, any paragraph run, and any list-item
+        // continuation run.
+        if ([[line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] length] == 0) {
+            commitPendingParagraph();
+            insideListItemContinuation = NO;
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        // List item marker line: takes precedence over both paragraph and setext-header
+        // eligibility (CommonMark does not allow a setext heading to consume a list-item
+        // line). One reference point per marker line; continuation lines of the same item
+        // are ordinary text lines that don't match the marker pattern, so they fall
+        // through below and are tracked via insideListItemContinuation instead.
+        if ([ulRegex numberOfMatchesInString:line options:0 range:full] > 0
+                || [olRegex numberOfMatchesInString:line options:0 range:full] > 0) {
+            commitPendingParagraph();
+            insideListItemContinuation = YES;
+            [kinds addObject:@(MPReferenceKindListItem)];
+            [lineNumbers addObject:@(lineNumber)];
+            previousLineHadContent = NO;
+            continue;
+        }
+
+        // A continuation line of the immediately preceding list item (e.g. an indented
+        // wrapped line) is not a separate reference point and does not start a new
+        // paragraph run.
+        if (insideListItemContinuation) {
+            previousLineHadContent = YES;
+            continue;
+        }
+
+        // Ordinary paragraph text that can anchor a setext underline. Only the FIRST
+        // line of a paragraph run becomes a tentative reference point; continuation
+        // lines (previousLineHadContent already YES) do not add another one.
+        if (!hasPendingParagraphLine && !previousLineHadContent) {
+            hasPendingParagraphLine = YES;
+            pendingParagraphLine = lineNumber;
+        }
+        previousLineHadContent = YES;
+    }
+
+    // End of document: any still-pending paragraph line was never followed by a setext
+    // underline, so commit it now.
+    commitPendingParagraph();
+
+    if (outLineNumbers) *outLineNumbers = lineNumbers;
+    return kinds;
+}
+
+/**
+ * Issue #436: Aligns the editor and preview reference-point sequences so they correspond
+ * 1:1 by index, which is the invariant syncScrollers/syncScrollersReverse rely on.
+ *
+ * The two detectors (editor regex vs preview DOM) can disagree mid-document; a single
+ * extra point on one side shifts every later index, which is the "synced only at the
+ * start and end" bug. This computes the longest common subsequence of the two *kind*
+ * sequences (matching on a coarse class — image, any header level, paragraph, or list
+ * item, since the two sides legitimately disagree on exact header level but must never
+ * cross-match a paragraph against a header, or a list item against either) and keeps
+ * only the matched points on each side. An unmatched point is dropped from whichever
+ * side it appears on, so the remaining points stay aligned regardless of where the
+ * divergence occurs.
+ *
+ * Fallback: if the type information is missing or inconsistent with the coordinate arrays
+ * (e.g. callers/tests that set only the Y arrays), it degrades to the original behavior of
+ * truncating both arrays to MIN count.
+ *
+ * Pure function: no view dependencies, so it is unit-testable headless.
+ */
++ (void)alignEditorYs:(NSArray<NSNumber *> *)editorYs
+          editorTypes:(NSArray<NSNumber *> *)editorTypes
+            previewYs:(NSArray<NSNumber *> *)previewYs
+         previewTypes:(NSArray<NSNumber *> *)previewTypes
+      alignedEditorYs:(NSArray<NSNumber *> **)outEditorYs
+     alignedPreviewYs:(NSArray<NSNumber *> **)outPreviewYs
+{
+    NSUInteger editorCount = editorYs.count;
+    NSUInteger previewCount = previewYs.count;
+
+    // Fallback to MIN-count truncation when type tags are absent or inconsistent.
+    if (editorTypes.count != editorCount || previewTypes.count != previewCount) {
+        NSUInteger minCount = MIN(editorCount, previewCount);
+        if (outEditorYs)
+            *outEditorYs = [editorYs subarrayWithRange:NSMakeRange(0, minCount)];
+        if (outPreviewYs)
+            *outPreviewYs = [previewYs subarrayWithRange:NSMakeRange(0, minCount)];
+        return;
+    }
+
+    // Coarse class for matching: images match images, any header matches any header,
+    // paragraphs match only paragraphs, and list items match only list items — each
+    // gets its own class so the LCS never cross-matches, e.g., a paragraph against a
+    // header just because the coarser image-vs-everything-else split would have allowed it.
+    NSInteger (^classOf)(NSNumber *) = ^NSInteger(NSNumber *kind) {
+        NSInteger k = kind.integerValue;
+        if (k == MPReferenceKindImage) return 0;
+        if (k == MPReferenceKindParagraph) return 2;
+        if (k == MPReferenceKindListItem) return 3;
+        return 1; // any header level h1-h6
+    };
+
+    // Exact linear-space LCS, trimming common edges before subdivision.
+    NSUInteger m = editorCount, n = previewCount;
+    NSMutableArray<NSNumber *> *alignedEditor = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *alignedPreview = [NSMutableArray array];
+    NSMutableData *editorClasses = [NSMutableData dataWithLength:m];
+    NSMutableData *previewClasses = [NSMutableData dataWithLength:n];
+    uint8_t *ec = editorClasses.mutableBytes, *pc = previewClasses.mutableBytes;
+    for (NSUInteger i = 0; i < m; i++) ec[i] = (uint8_t)classOf(editorTypes[i]);
+    for (NSUInteger j = 0; j < n; j++) pc[j] = (uint8_t)classOf(previewTypes[j]);
+    NSMutableData *forward = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
+    NSMutableData *reverse = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
+    MPAlignReferenceRange(ec, NSMakeRange(0, m), pc, NSMakeRange(0, n),
+        forward.mutableBytes, reverse.mutableBytes, editorYs, previewYs, alignedEditor, alignedPreview);
+
+    if (outEditorYs) *outEditorYs = alignedEditor;
+    if (outPreviewYs) *outPreviewYs = alignedPreview;
+}
+
+/**
+ * Issue #436: Realigns _editorHeaderLocations and _webViewHeaderLocations using the kind
+ * tags so syncScrollers/syncScrollersReverse cross-index matching reference points. See
+ * +alignEditorYs:... for the algorithm; this just wires the instance state through it and
+ * stores the aligned results back.
  */
 - (void)validateHeaderLocationAlignment
 {
-    NSUInteger editorCount = _editorHeaderLocations.count;
-    NSUInteger previewCount = _webViewHeaderLocations.count;
-    if (editorCount != previewCount)
-    {
-        NSUInteger minCount = MIN(editorCount, previewCount);
+    NSArray<NSNumber *> *alignedEditor = nil;
+    NSArray<NSNumber *> *alignedPreview = nil;
+    [MPDocument alignEditorYs:_editorHeaderLocations
+                  editorTypes:_editorHeaderTypes
+                    previewYs:_webViewHeaderLocations
+                 previewTypes:_webViewHeaderTypes
+              alignedEditorYs:&alignedEditor
+             alignedPreviewYs:&alignedPreview];
 #ifdef DEBUG
-        NSLog(@"[ScrollSync] Header location count mismatch: editor=%lu preview=%lu, truncating to %lu",
-              (unsigned long)editorCount, (unsigned long)previewCount, (unsigned long)minCount);
-#endif
-        if (editorCount > minCount)
-            _editorHeaderLocations = [_editorHeaderLocations subarrayWithRange:NSMakeRange(0, minCount)];
-        if (previewCount > minCount)
-            _webViewHeaderLocations = [_webViewHeaderLocations subarrayWithRange:NSMakeRange(0, minCount)];
+    if (alignedEditor.count != _editorHeaderLocations.count
+            || alignedPreview.count != _webViewHeaderLocations.count) {
+        NSLog(@"[ScrollSync] Realigned reference points: editor %lu->%lu, preview %lu->%lu",
+              (unsigned long)_editorHeaderLocations.count, (unsigned long)alignedEditor.count,
+              (unsigned long)_webViewHeaderLocations.count, (unsigned long)alignedPreview.count);
     }
+#endif
+    _editorHeaderLocations = alignedEditor;
+    _webViewHeaderLocations = alignedPreview;
 }
 
 /**
  * Synchronizes preview pane scroll position with editor pane position.
  *
  * Algorithm:
- * 1. Find reference points (headers/images) before and after current editor position
+ * 1. Find reference points (headers/images/paragraphs/list items) before and after current editor position
  * 2. Calculate percentage scrolled between those reference points
  * 3. Apply same percentage between corresponding preview reference points
  * 4. Use "tapering" at document edges to center-align content mid-document but
@@ -2591,6 +4540,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     CGFloat editorVisibleHeight = ceilf(NSHeight(self.editor.enclosingScrollView.contentView.bounds));
     CGFloat previewContentHeight = ceilf(NSHeight(self.preview.enclosingScrollView.documentView.bounds));
     CGFloat previewVisibleHeight = ceilf(NSHeight(self.preview.enclosingScrollView.contentView.bounds));
+    if (editorVisibleHeight <= 0 || previewVisibleHeight <= 0) return;
     NSInteger relativeHeaderIndex = -1; // -1 is start of document, before any other header
     CGFloat currY = NSMinY(self.editor.enclosingScrollView.contentView.bounds);
     CGFloat minY = 0;
@@ -2652,7 +4602,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     CGFloat bottomHeaderY = previewContentHeight - previewVisibleHeight;
     
     // Find the Y positions in the preview window that we're scrolling between
-    if ([_webViewHeaderLocations count] > relativeHeaderIndex)
+    if (relativeHeaderIndex >= 0 && [_webViewHeaderLocations count] > (NSUInteger)relativeHeaderIndex)
     {
         topHeaderY = floorf([_webViewHeaderLocations[relativeHeaderIndex] doubleValue]) - adjustmentForScroll;
     }
@@ -2665,6 +4615,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     // Now we scroll percentScrolledBetweenHeaders percent between those two positions in the webview
     CGFloat previewY = topHeaderY + (bottomHeaderY - topHeaderY) * percentScrolledBetweenHeaders;
     NSRect contentBounds = self.preview.enclosingScrollView.contentView.bounds;
+    previewY = MAX(0, MIN(previewY, MAX(0, NSHeight(self.preview.enclosingScrollView.documentView.bounds) - NSHeight(contentBounds))));
     contentBounds.origin.y = previewY;
 
     // Issue #342: No flag toggles needed — previewBoundsDidChange: is guarded
@@ -2677,13 +4628,170 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
 }
 
 /**
+ * Synchronizes preview pane scroll position with the editor's cursor position,
+ * aligning the corresponding preview content to the same on-screen row as the
+ * cursor (rather than centering the viewport, as -syncScrollers does).
+ *
+ * Algorithm:
+ * 1. Find the reference points (headers/images/paragraphs/list items) before and after the cursor's
+ *    absolute position in the editor's full document.
+ * 2. Calculate what percentage of the way the cursor is between those points.
+ * 3. Apply that percentage between the corresponding preview reference points
+ *    to find the absolute preview Y that corresponds to the cursor's line.
+ * 4. Scroll the preview so that Y lands at the same distance from the top of
+ *    the preview pane as the cursor currently sits from the top of the editor
+ *    pane, so the two lines land on the same screen row.
+ */
+- (void)syncScrollersToCursor
+{
+    if (!self.editor)
+        return;                              // Headless / nib not yet loaded.
+    if (!self.editorVisible)
+        return;                              // Cursor position is meaningless when hidden.
+
+    NSRange selection = self.editor.selectedRange;
+    NSUInteger cursorLocation = MIN(selection.location, self.editor.string.length);
+
+    // Ask the layout manager for the line fragment containing the cursor's glyph, then
+    // take its origin — this is the reliable way to get a cursor's vertical position;
+    // boundingRectForGlyphRange: with a zero-length range returns a degenerate empty
+    // rect and cannot be used to locate the cursor.
+    NSLayoutManager *cursorLayoutManager = [self.editor layoutManager];
+    NSTextContainer *cursorTextContainer = [self.editor textContainer];
+    NSUInteger cursorGlyphIndex =
+        [cursorLayoutManager glyphIndexForCharacterAtIndex:cursorLocation];
+    NSRange lineGlyphRange;
+    NSRect cursorRect;
+    if (cursorGlyphIndex < cursorLayoutManager.numberOfGlyphs)
+    {
+        cursorRect = [cursorLayoutManager lineFragmentRectForGlyphAtIndex:cursorGlyphIndex
+                                                            effectiveRange:&lineGlyphRange];
+    }
+    else
+    {
+        // Cursor is at the very end of the document, past the last glyph: use the
+        // extra line fragment rect, which NSLayoutManager always keeps up to date
+        // for the position just after the last character.
+        cursorRect = [cursorLayoutManager extraLineFragmentRect];
+    }
+
+    CGFloat previewY = [MPDocument previewYForCursorY:NSMidY(cursorRect)
+                                   editorContentHeight:ceilf(NSHeight(self.editor.enclosingScrollView.documentView.bounds))
+                                   editorVisibleHeight:ceilf(NSHeight(self.editor.enclosingScrollView.contentView.bounds))
+                                   editorScrollOffsetY:NSMinY(self.editor.enclosingScrollView.contentView.bounds)
+                                  previewContentHeight:ceilf(NSHeight(self.preview.enclosingScrollView.documentView.bounds))
+                                  previewVisibleHeight:ceilf(NSHeight(self.preview.enclosingScrollView.contentView.bounds))
+                                   editorHeaderLocations:_editorHeaderLocations
+                                  webViewHeaderLocations:_webViewHeaderLocations];
+
+    NSRect contentBounds = self.preview.enclosingScrollView.contentView.bounds;
+    previewY = MAX(0, MIN(previewY, MAX(0, NSHeight(self.preview.enclosingScrollView.documentView.bounds) - NSHeight(contentBounds))));
+    contentBounds.origin.y = previewY;
+
+    // Issue #342: No flag toggles needed — previewBoundsDidChange: is guarded
+    // by scrollOwner != MPScrollOwnerPreview, which suppresses the synchronous
+    // NSViewBoundsDidChangeNotification fired by this bounds assignment.
+    self.preview.enclosingScrollView.contentView.bounds = contentBounds;
+
+    // Save this scroll position so it persists across preview refreshes
+    self.lastPreviewScrollTop = previewY;
+}
+
+/**
+ * Pure geometry helper for -syncScrollersToCursor, extracted so its math can be
+ * unit-tested with concrete numbers instead of live NSTextView/WebView geometry.
+ *
+ * Given the cursor's absolute Y position in the editor's full document, finds the
+ * corresponding absolute Y in the preview's full document (via the same
+ * reference-point bracketing/interpolation -syncScrollers uses), then converts the
+ * cursor's position within the editor's *visible viewport* to a FRACTION of that
+ * viewport's height, and applies that fraction against the preview's viewport
+ * height. The fraction (not a raw pixel offset) is what carries over correctly
+ * between the two panes, since they render at different scales (different fonts,
+ * line heights, and pane widths mean a given pixel offset represents a different
+ * amount of visual content in each).
+ */
++ (CGFloat)previewYForCursorY:(CGFloat)cursorDocumentY
+           editorContentHeight:(CGFloat)editorContentHeight
+           editorVisibleHeight:(CGFloat)editorVisibleHeight
+           editorScrollOffsetY:(CGFloat)editorScrollOffsetY
+          previewContentHeight:(CGFloat)previewContentHeight
+          previewVisibleHeight:(CGFloat)previewVisibleHeight
+        editorHeaderLocations:(NSArray<NSNumber *> *)editorHeaderLocations
+       webViewHeaderLocations:(NSArray<NSNumber *> *)webViewHeaderLocations
+{
+    NSInteger relativeHeaderIndex = -1; // -1 is start of document, before any other header
+    CGFloat minY = 0;
+    CGFloat maxY = 0;
+    BOOL foundMaxY = NO;
+
+    // Bracket the cursor's absolute document position between the nearest reference
+    // points (headers/images/paragraphs/list items), with no viewport-centering taper: unlike -syncScrollers,
+    // we want the corresponding preview row to land at an exact screen position, not a
+    // centered one.
+    for (NSNumber *headerYNum in editorHeaderLocations) {
+        CGFloat headerY = [headerYNum floatValue];
+
+        if (headerY < cursorDocumentY)
+        {
+            relativeHeaderIndex += 1;
+            minY = headerY;
+        } else if (!foundMaxY)
+        {
+            maxY = headerY;
+            foundMaxY = YES;
+        }
+    }
+
+    if (!foundMaxY)
+    {
+        // No reference point after the cursor: interpolate to the end of the document.
+        maxY = editorContentHeight;
+    }
+
+    CGFloat cursorOffsetFromMin = MAX(0, cursorDocumentY - minY);
+    CGFloat spanY = maxY - minY;
+    CGFloat percentBetweenHeaders = (spanY < 0.001) ? 0 : MAX(0, MIN(1.0, cursorOffsetFromMin / spanY));
+
+    // Find the Y positions in the preview window that we're interpolating between.
+    CGFloat topHeaderY = 0;
+    CGFloat bottomHeaderY = previewContentHeight;
+
+    if (relativeHeaderIndex >= 0 && [webViewHeaderLocations count] > (NSUInteger)relativeHeaderIndex)
+    {
+        topHeaderY = floorf([webViewHeaderLocations[relativeHeaderIndex] doubleValue]);
+    }
+
+    if (!foundMaxY)
+    {
+        bottomHeaderY = previewContentHeight;
+    }
+    else if ([webViewHeaderLocations count] > relativeHeaderIndex + 1)
+    {
+        bottomHeaderY = ceilf([webViewHeaderLocations[relativeHeaderIndex + 1] doubleValue]);
+    }
+
+    // The absolute preview Y that corresponds to the cursor's line.
+    CGFloat matchingPreviewY = topHeaderY + (bottomHeaderY - topHeaderY) * percentBetweenHeaders;
+
+    // The cursor's position within the editor's visible viewport, as a fraction of
+    // that viewport's height.
+    CGFloat cursorFractionFromEditorTop = editorVisibleHeight < 0.001 ? 0 :
+        MAX(0, MIN(1.0, (cursorDocumentY - editorScrollOffsetY) / editorVisibleHeight));
+
+    CGFloat previewY = matchingPreviewY - cursorFractionFromEditorTop * previewVisibleHeight;
+    previewY = MAX(0, MIN(previewY, previewContentHeight - previewVisibleHeight));
+    return previewY;
+}
+
+/**
  * Synchronizes editor pane scroll position with preview pane position.
  *
  * This is the reverse of syncScrollers - when the user scrolls the preview,
  * this method scrolls the editor to the corresponding position.
  *
  * Algorithm:
- * 1. Find reference points (headers/images) before and after current preview position
+ * 1. Find reference points (headers/images/paragraphs/list items) before and after current preview position
  * 2. Calculate percentage scrolled between those reference points
  * 3. Apply same percentage between corresponding editor reference points
  * 4. Use "tapering" at document edges to center-align content mid-document but
@@ -2695,6 +4803,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     CGFloat previewVisibleHeight = ceilf(NSHeight(self.preview.enclosingScrollView.contentView.bounds));
     CGFloat editorContentHeight = ceilf(NSHeight(self.editor.enclosingScrollView.documentView.bounds));
     CGFloat editorVisibleHeight = ceilf(NSHeight(self.editor.enclosingScrollView.contentView.bounds));
+    if (editorVisibleHeight <= 0 || previewVisibleHeight <= 0) return;
     NSInteger relativeHeaderIndex = -1; // -1 is start of document, before any other header
     CGFloat currY = NSMinY(self.preview.enclosingScrollView.contentView.bounds);
     CGFloat minY = 0;
@@ -2755,7 +4864,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     CGFloat bottomHeaderY = editorContentHeight - editorVisibleHeight;
 
     // Find the Y positions in the editor that we're scrolling between
-    if ([_editorHeaderLocations count] > relativeHeaderIndex)
+    if (relativeHeaderIndex >= 0 && [_editorHeaderLocations count] > (NSUInteger)relativeHeaderIndex)
     {
         topHeaderY = floorf([_editorHeaderLocations[relativeHeaderIndex] doubleValue]) - adjustmentForScroll;
     }
@@ -2768,6 +4877,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     // Now we scroll percentScrolledBetweenHeaders percent between those two positions in the editor
     CGFloat editorY = topHeaderY + (bottomHeaderY - topHeaderY) * percentScrolledBetweenHeaders;
     NSRect contentBounds = self.editor.enclosingScrollView.contentView.bounds;
+    editorY = MAX(0, MIN(editorY, MAX(0, editorContentHeight - editorVisibleHeight)));
     contentBounds.origin.y = editorY;
 
     // Issue #342: No flag toggles needed — editorBoundsDidChange: is guarded
@@ -2801,6 +4911,7 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     }
 
     [self setupEditor:NSStringFromSelector(@selector(editorHorizontalInset))];
+    self.previewVisibleAtLastResize = self.previewVisible;
 }
 
 - (NSString *)presumedFileName
@@ -2811,7 +4922,15 @@ static void (^MPGetPreviewLoadingCompletionHandler(MPDocument *doc))()
     NSString *title = nil;
     NSString *string = self.editor.string;
     if (self.preferences.htmlDetectFrontMatter)
-        title = [[[string frontMatter:NULL] objectForKey:@"title"] description];
+    {
+        id frontMatter = [string frontMatter:NULL];
+        if ([frontMatter respondsToSelector:@selector(objectForKey:)])
+        {
+            id value = [frontMatter objectForKey:@"title"];
+            if ([value isKindOfClass:[NSString class]])
+                title = value;
+        }
+    }
     if (title)
         return title;
 
@@ -3025,20 +5144,49 @@ to link outside that scope.", \
 {
     if ([doc respondsToSelector:@selector(setPrinting:)])
         ((MPDocument *)doc).printing = NO;
-    if (context)
+
+    // Issue #504: If this print completion was a save-to-PDF export, post-
+    // process the exported file to inject clickable internal anchor links.
+    // Gate on the stash, NOT on `context`: a normal Cmd-P print also has nil
+    // context, but never sets pdfExportURL, so it is correctly excluded here.
+    // Best-effort — annotation failures are never surfaced to the user, and
+    // the single-slot stash is always cleared once consumed.
+    MPDocument *mpDoc = (MPDocument *)doc;
+    if (mpDoc.pdfExportURL)
     {
-        NSInvocation *invocation = (__bridge NSInvocation *)context;
-        if ([invocation isKindOfClass:[NSInvocation class]])
-        {
-            [invocation setArgument:&doc atIndex:0];
-            [invocation setArgument:&ok atIndex:1];
-            [invocation invoke];
+        NSURL *exportURL = mpDoc.pdfExportURL;
+        @try {
+            if (ok)
+                [mpDoc postProcessExportedPDFAtURL:exportURL];
+        } @finally {
+            mpDoc.pdfExportURL = nil;
         }
     }
+
+    // The context is the invocation retained for this callback in
+    // -printDocumentWithSettings:showPrintPanel:delegate:didPrintSelector:
+    // contextInfo:, or NULL when the caller gave no delegate.
+    NSInvocation *invocation = (__bridge_transfer NSInvocation *)context;
+    [invocation setArgument:&doc atIndex:2];
+    [invocation setArgument:&ok atIndex:3];
+    [invocation invoke];
 }
 
 
 #pragma mark - Interactive Checkbox Support (Issue #269)
+
+- (NSDictionary<NSString *, NSString *> *)queryItemsByNameForURL:(NSURL *)url
+{
+    NSURLComponents *components =
+        [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSMutableDictionary *items = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in components.queryItems)
+    {
+        if (item.name.length && item.value)
+            items[item.name] = item.value;
+    }
+    return items;
+}
 
 /**
  * Handle the checkbox toggle URL from the preview.
@@ -3049,17 +5197,7 @@ to link outside that scope.", \
     if (![url.host isEqualToString:@"toggle"])
         return;
 
-    NSURLComponents *components =
-        [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
-    NSString *token = nil;
-    for (NSURLQueryItem *item in components.queryItems)
-    {
-        if ([item.name isEqualToString:@"token"])
-        {
-            token = item.value;
-            break;
-        }
-    }
+    NSString *token = [self queryItemsByNameForURL:url][@"token"];
     if (!token.length
         || ![token isEqualToString:self.renderer.checkboxBridgeToken])
     {
@@ -3076,167 +5214,179 @@ to link outside that scope.", \
     if (index < 0)
         return;
 
+    NSString *markdown = self.editor.string;
     NSString *newMarkdown = [MPDocument toggleCheckboxAtIndex:(NSUInteger)index
-                                                   inMarkdown:self.editor.string];
-    if (![newMarkdown isEqualToString:self.editor.string])
+                                                   inMarkdown:markdown
+                                                     renderer:self.renderer];
+
+    // A toggle replaces one character, the checkbox's state. Find it.
+    NSUInteger location = 0;
+    while (location < markdown.length
+           && [markdown characterAtIndex:location]
+               == [newMarkdown characterAtIndex:location])
     {
-        // Preserve cursor position
-        NSRange selectedRange = self.editor.selectedRange;
-
-        // Replace the editor content
-        [self.editor.textStorage beginEditing];
-        [self.editor.textStorage replaceCharactersInRange:NSMakeRange(0, self.editor.string.length)
-                                               withString:newMarkdown];
-        [self.editor.textStorage endEditing];
-
-        // Gap 10: textStorage editing doesn't fire NSTextDidChangeNotification.
-        // Mirror editorTextDidChange: — trigger render and claim ownership.
-        if (self.needsHtml)
-        {
-            [self.renderer parseAndRenderLater];
-            _scrollOwner = MPScrollOwnerEditor;
-        }
-
-        // Restore cursor position (adjust if needed)
-        if (selectedRange.location <= newMarkdown.length)
-        {
-            self.editor.selectedRange = selectedRange;
-        }
+        location++;
+    }
+    if (location < markdown.length)
+    {
+        NSRange range = NSMakeRange(location, 1);
+        [self replaceEditorCharactersInRange:range
+                                  withString:[newMarkdown
+                                                 substringWithRange:range]];
     }
 }
 
 /**
- * Toggle the checkbox at the specified index in the markdown source.
- * Unchecked checkboxes ([ ]) become checked ([x]), and vice versa.
- * Returns the modified markdown, or the original if index is out of bounds.
+ * Replace characters in the editor as an undoable change of the document,
+ * for an edit that does not come from the editor.
  *
- * IMPORTANT: Indices are assigned in depth-first order to match hoedown's
- * rendering behavior. Nested list items get lower indices than their parent.
+ * The text storage is edited directly: the editor refuses changes while its
+ * pane is collapsed (-splitViewDidResizeSubviews: makes it non-editable),
+ * which is when the preview is the only way to change the document. The
+ * inverse edit goes to the document's undo manager, which is also the
+ * editor's. That registration is what marks the document edited, and what
+ * keeps the edited state in step with the text through undo and redo, so
+ * there is no -updateChangeCount: here.
+ */
+- (void)replaceEditorCharactersInRange:(NSRange)range
+                            withString:(NSString *)string
+{
+    NSTextStorage *textStorage = self.editor.textStorage;
+    if (NSMaxRange(range) > textStorage.length)
+        return;
+
+    NSString *replaced = [textStorage.string substringWithRange:range];
+    NSRange inverseRange = NSMakeRange(range.location, string.length);
+    // Typing that follows must not join the undo step of typing before
+    // this edit, which is now further down the undo stack.
+    [self.editor breakUndoCoalescing];
+    [[self.undoManager prepareWithInvocationTarget:self]
+        replaceEditorCharactersInRange:inverseRange withString:replaced];
+
+    // Preserve cursor position
+    NSRange selectedRange = self.editor.selectedRange;
+
+    [textStorage beginEditing];
+    [textStorage replaceCharactersInRange:range withString:string];
+    [textStorage endEditing];
+
+    // Issue #376: the highlighter only re-parses on
+    // NSTextDidChangeNotification, which a direct textStorage edit does not
+    // fire ("Gap 10" below), so re-highlight explicitly, following
+    // -reloadFromLoadedString's programmatic-swap recipe. (That path's
+    // -readClearTextStylesFromTextView is skipped: the edit leaves the font,
+    // theme, and default color unchanged, so the highlighter's clear
+    // baselines are still valid.)
+    [self.highlighter clearHighlighting];
+    [self.highlighter parseAndHighlightNow];
+
+    // Gap 10: textStorage editing doesn't fire NSTextDidChangeNotification.
+    // Mirror editorTextDidChange: — trigger render and claim ownership.
+    if (self.needsHtml)
+    {
+        [self.renderer parseAndRenderLater];
+        _scrollOwner = MPScrollOwnerEditor;
+    }
+
+    // Restore cursor position, if it is still inside the text
+    if (selectedRange.location <= textStorage.length)
+        self.editor.selectedRange = selectedRange;
+}
+
+/**
+ * Toggle the checkbox the renderer gives the specified data-checkbox-index.
+ * Unchecked checkboxes ([ ]) become checked ([x]), and vice versa. An
+ * indeterminate checkbox ([-], the partially-done state; see
+ * https://github.com/orgs/community/discussions/19199) becomes checked,
+ * matching how the platform treats a click on an indeterminate checkbox.
+ *
+ * Only the renderer knows which list items are checkboxes and in what order
+ * it numbered them, and it cannot say where in the source each came from.
+ * So the text is rendered a few more times with the state characters of the
+ * lines that may be task items set to a pattern, and the line is read back
+ * from the states the checkbox shows. The answer is used only if rendering
+ * it gives the same HTML with that one checkbox toggled; otherwise the
+ * original markdown is returned.
  * Related to GitHub issue #269.
  */
-+ (NSString *)toggleCheckboxAtIndex:(NSUInteger)index inMarkdown:(NSString *)markdown
++ (NSString *)toggleCheckboxAtIndex:(NSUInteger)index
+                         inMarkdown:(NSString *)markdown
+                           renderer:(MPRenderer *)renderer
 {
     if (!markdown || markdown.length == 0)
         return markdown;
 
-    // Regex pattern to match checkbox syntax: - [ ], - [x], * [ ], * [x], + [ ], + [x], 1. [ ], etc.
-    // Note: Only lowercase [x] is recognized by hoedown, so we only match that.
-    NSError *error = nil;
+    // Lines that may be task items: indentation and blockquote markers, a
+    // list marker, and the checkbox syntax: - [ ], - [x], - [X], - [-], etc.
     NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:@"^([ \\t]*)[-*+][ \\t]+\\[([ x])\\]|^([ \\t]*)\\d+\\.[ \\t]+\\[([ x])\\]"
+        regularExpressionWithPattern:
+            @"^[ \\t>]*(?:[-*+]|\\d+\\.)[ \\t]+\\[([ xX-])\\]"
                              options:NSRegularExpressionAnchorsMatchLines
-                               error:&error];
-
-    if (error)
+                               error:NULL];
+    NSArray<NSTextCheckingResult *> *candidates =
+        [regex matchesInString:markdown options:0
+                         range:NSMakeRange(0, markdown.length)];
+    NSUInteger count = candidates.count;
+    if (count == 0)
         return markdown;
 
-    // We need to skip checkboxes inside code blocks.
-    NSMutableIndexSet *codeBlockRanges = [NSMutableIndexSet indexSet];
-
-    // Find fenced code blocks (``` or ~~~)
-    NSRegularExpression *fencedCodeRegex = [NSRegularExpression
-        regularExpressionWithPattern:@"^[ \\t]*(```|~~~).*?\\n[\\s\\S]*?^[ \\t]*\\1[ \\t]*$"
-                             options:NSRegularExpressionAnchorsMatchLines
-                               error:nil];
-    NSArray *fencedMatches = [fencedCodeRegex matchesInString:markdown
-                                                      options:0
-                                                        range:NSMakeRange(0, markdown.length)];
-    for (NSTextCheckingResult *match in fencedMatches)
-    {
-        [codeBlockRanges addIndexesInRange:match.range];
-    }
-
-    // Find all checkbox matches in document order
-    NSArray *matches = [regex matchesInString:markdown
-                                      options:0
-                                        range:NSMakeRange(0, markdown.length)];
-
-    // Build list of valid checkboxes with their indentation levels
-    NSMutableArray *checkboxes = [NSMutableArray array];
-    for (NSTextCheckingResult *match in matches)
-    {
-        // Skip if this match is inside a code block
-        if ([codeBlockRanges containsIndex:match.range.location])
-            continue;
-
-        // Get indentation level (capture group 1 or 3)
-        NSRange indentRange = [match rangeAtIndex:1];
-        if (indentRange.location == NSNotFound)
-            indentRange = [match rangeAtIndex:3];
-        NSUInteger indentLevel = (indentRange.location != NSNotFound) ? indentRange.length : 0;
-
-        // Get checkbox content range (capture group 2 or 4)
-        NSRange contentRange = [match rangeAtIndex:2];
-        if (contentRange.location == NSNotFound)
-            contentRange = [match rangeAtIndex:4];
-
-        if (contentRange.location != NSNotFound)
-        {
-            [checkboxes addObject:@{
-                @"match": match,
-                @"indent": @(indentLevel),
-                @"contentRange": [NSValue valueWithRange:contentRange]
-            }];
-        }
-    }
-
-    if (checkboxes.count == 0)
+    NSString *states = nil;
+    NSString *html = [renderer checkboxProbeHTMLForMarkdown:markdown
+                                                     states:&states];
+    if (index >= states.length)
         return markdown;
 
-    // Compute depth-first order using a stack-based algorithm.
-    // This matches hoedown's behavior where nested items are rendered before their parent.
-    // Algorithm: For each checkbox, pop stack items with indent >= current indent, then push.
-    NSMutableArray *stack = [NSMutableArray array];
-    NSMutableArray *depthFirstOrder = [NSMutableArray array];
-
-    for (NSUInteger i = 0; i < checkboxes.count; i++)
+    // Number the candidates from 1 and render once per bit of those numbers,
+    // with each candidate checked where its number has that bit set. The
+    // states the checkbox shows across the renders spell its candidate's
+    // number, or 0 when it is none of them.
+    NSUInteger number = 0;
+    for (NSUInteger bit = 0; (count >> bit) != 0; bit++)
     {
-        NSDictionary *current = checkboxes[i];
-        NSUInteger currentIndent = [current[@"indent"] unsignedIntegerValue];
-
-        // Pop items from stack that are NOT parents of this item
-        while (stack.count > 0)
+        NSMutableString *probe = [markdown mutableCopy];
+        for (NSUInteger i = 0; i < count; i++)
         {
-            NSDictionary *top = stack.lastObject;
-            NSUInteger topIndent = [top[@"indent"] unsignedIntegerValue];
-            if (topIndent >= currentIndent)
-            {
-                [depthFirstOrder addObject:top];
-                [stack removeLastObject];
-            }
-            else
-            {
-                break;
-            }
+            BOOL checked = (((i + 1) >> bit) & 1) != 0;
+            [probe replaceCharactersInRange:[candidates[i] rangeAtIndex:1]
+                                 withString:checked ? @"x" : @" "];
         }
 
-        [stack addObject:current];
+        NSString *probeStates = nil;
+        [renderer checkboxProbeHTMLForMarkdown:probe states:&probeStates];
+        if (index >= probeStates.length)
+            return markdown;
+        if ([probeStates characterAtIndex:index] == 'x')
+            number |= (NSUInteger)1 << bit;
     }
-
-    // Pop remaining items from stack
-    while (stack.count > 0)
-    {
-        [depthFirstOrder addObject:stack.lastObject];
-        [stack removeLastObject];
-    }
-
-    // Check if index is valid
-    if (index >= depthFirstOrder.count)
+    if (number == 0 || number > count)
         return markdown;
 
-    // Find the target checkbox in depth-first order
-    NSDictionary *target = depthFirstOrder[index];
-    NSRange checkboxContentRange = [target[@"contentRange"] rangeValue];
-
-    NSString *currentState = [markdown substringWithRange:checkboxContentRange];
-    NSString *newState;
-    if ([currentState isEqualToString:@" "])
-        newState = @"x";
-    else
-        newState = @" ";
-
+    // Open (" ") and indeterminate ("-") both resolve to done on a click, the
+    // way clicking an indeterminate checkbox behaves on macOS; "x"/"X" go
+    // back to open.
+    NSRange stateRange = [candidates[number - 1] rangeAtIndex:1];
+    NSString *currentState = [markdown substringWithRange:stateRange];
+    BOOL isDone = [currentState isEqualToString:@"x"] ||
+                  [currentState isEqualToString:@"X"];
     NSMutableString *result = [markdown mutableCopy];
-    [result replaceCharactersInRange:checkboxContentRange withString:newState];
+    [result replaceCharactersInRange:stateRange
+                          withString:isDone ? @" " : @"x"];
+
+    // The probes can be misled, by a checkbox that is not a candidate or by
+    // a state character that changes how the text parses. Keep the result
+    // only if it renders as the original does, with this checkbox toggled.
+    BOOL wasChecked = [states characterAtIndex:index] == 'x';
+    NSMutableString *expectedStates = [states mutableCopy];
+    [expectedStates replaceCharactersInRange:NSMakeRange(index, 1)
+                                  withString:wasChecked ? @" " : @"x"];
+    NSString *resultStates = nil;
+    NSString *resultHTML =
+        [renderer checkboxProbeHTMLForMarkdown:result states:&resultStates];
+    if (![resultHTML isEqualToString:html]
+        || ![resultStates isEqualToString:expectedStates])
+    {
+        return markdown;
+    }
     return result;
 }
 
@@ -3245,11 +5395,18 @@ to link outside that scope.", \
 
 - (void)startFileWatching
 {
+    // Tear down any previously-armed watcher first, so an early return below
+    // (nil URL, or a path that cannot be watched) can never leak a stale
+    // watcher for an old session. Related to #478.
+    [self stopFileWatching];
+
     if (!self.fileURL || !self.fileURL.isFileURL)
         return;
 
-    [self stopFileWatching];
+    if (![MPFileWatcher canWatchPath:self.fileURL.path])
+        return;
 
+    NSUInteger generation = self.fileWatchGeneration;
     __weak MPDocument *weakSelf = self;
     self.fileWatcher = [[MPFileWatcher alloc]
         initWithPath:self.fileURL.path
@@ -3264,7 +5421,7 @@ to link outside that scope.", \
                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                      dispatch_get_main_queue(), ^{
                      MPDocument *s = weakSelf;
-                     if (!s) return;                                       // document closed
+                     if (!s || s.fileWatchGeneration != generation) return;
                      if (![s.fileURL.path isEqualToString:path]) return;  // Save As changed URL
                      if (s.fileWatcher.isWatching) return;                // already restarted
                      if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
@@ -3283,15 +5440,62 @@ to link outside that scope.", \
 
 - (void)stopFileWatching
 {
+    self.fileWatchGeneration++;
+    self.externalChangeCoalescePending = NO;
     [self.fileWatcher stopWatching];
     self.fileWatcher = nil;
-    [self.resourceWatcherSet stopAll];
 }
 
+// Entry point from the file watcher. Everything here is about deciding whether
+// a notification deserves a decision at all; the decision itself lives in
+// -processExternalFileChange.
 - (void)handleExternalFileChange
 {
     // Ignore if this was our own save
     if (self.isSelfSaving)
+        return;
+
+    // Issue #543: While the keep/discard sheet is up, drop further
+    // notifications rather than letting them pile up behind it. Nothing is
+    // lost by doing so: "Discard" reads the file at the moment it is clicked,
+    // so it already reflects every write that landed while the sheet was open.
+    if (self.externalChangePromptVisible)
+        return;
+
+    // Issue #543: Collapse a burst of write notifications into one decision,
+    // so a chunked external save produces a single dialog (or a single silent
+    // reload) instead of one per chunk. This is a leading-edge throttle, not a
+    // resetting debounce: the window opens on the first notification and fires
+    // once the interval elapses; later notifications inside it are dropped but
+    // do not extend it. A writer whose chunks are spaced further apart than the
+    // interval can therefore still produce more than one decision, which is an
+    // accepted trade-off for keeping ordinary fast local saves to one decision.
+    if (self.externalChangeCoalescePending)
+        return;
+    self.externalChangeCoalescePending = YES;
+
+    NSUInteger generation = self.fileWatchGeneration;
+    __weak MPDocument *weakSelf = self;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(self.externalChangeCoalesceInterval * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            MPDocument *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.fileWatchGeneration != generation)
+                return;
+            strongSelf.externalChangeCoalescePending = NO;
+            [strongSelf processExternalFileChange];
+        });
+}
+
+- (void)processExternalFileChange
+{
+    // Re-checked here as well as on the way in: the coalescing window can
+    // straddle the start of one of our own saves.
+    if (self.documentClosed || self.isSelfSaving)
+        return;
+
+    if (!self.fileURL || !self.fileURL.isFileURL)
         return;
 
     // Verify the file actually changed by checking modification date
@@ -3305,17 +5509,20 @@ to link outside that scope.", \
 
     NSDate *diskModDate = attrs[NSFileModificationDate];
 
-    // If dates match (or disk is older), no real change
+    // Backup restores can preserve or decrease the timestamp. With the same
+    // date, compare against the bytes actually read/saved, not the dirty editor.
     if (currentModDate && diskModDate &&
         [diskModDate compare:currentModDate] != NSOrderedDescending)
     {
-        return;
+        if (!self.diskContentFingerprint) return;
+        NSData *diskData = [NSData dataWithContentsOfURL:self.fileURL
+                                              options:0 error:&error];
+        if (!diskData || [MPDocumentContentFingerprint(diskData)
+                         isEqual:self.diskContentFingerprint]) return;
     }
 
     // File has been modified externally.
-    // When autosave is off, always prompt instead of silently reloading,
-    // so the user stays in control of what's in their editor.
-    if ([self isDocumentEdited] || !self.preferences.editorAutoSave)
+    if ([self shouldPromptBeforeReloadingExternalChanges])
     {
         [self promptForReloadWithExternalChanges];
     }
@@ -3325,8 +5532,84 @@ to link outside that scope.", \
     }
 }
 
+// Issue #543: The dialog exists to protect unsaved work, so it is only worth
+// showing when there is unsaved work to protect. It used to fire whenever Auto
+// Save was off as well, which meant anyone who keeps Auto Save off was asked to
+// confirm every external change even on a pristine document — nothing was at
+// stake and the only available answer was "Discard".
+- (BOOL)shouldPromptBeforeReloadingExternalChanges
+{
+    return [self isDocumentEdited];
+}
+
 - (void)promptForReloadWithExternalChanges
 {
+    // Issue #543: AppKit queues sheets rather than collapsing them, so without
+    // this guard a document could accumulate a stack of identical dialogs.
+    if (self.externalChangePromptVisible)
+        return;
+    self.externalChangePromptVisible = YES;
+
+    NSURL *promptURL = self.fileURL;
+    __weak MPDocument *weakSelf = self;
+    void (^completion)(BOOL) = ^(BOOL shouldReload) {
+        MPDocument *strongSelf = weakSelf;
+        if (!strongSelf)
+            return;
+        strongSelf.externalChangePromptVisible = NO;
+        if (shouldReload && !strongSelf.documentClosed && [strongSelf.fileURL isEqual:promptURL])
+            [strongSelf reloadFromDisk];
+    };
+
+    // Tests substitute a presenter so the surrounding logic can be exercised
+    // without entering a real modal session.
+    if (self.externalChangePromptPresenter)
+    {
+        self.externalChangePromptPresenter(completion);
+        return;
+    }
+
+    [self presentExternalChangeAlertWithCompletion:completion];
+}
+
+- (void)presentReloadFailureForReadError:(NSError *)readError
+{
+    NSDictionary *info = @{
+        NSLocalizedDescriptionKey: [NSString stringWithFormat:
+            NSLocalizedString(@"MacDown couldn’t reload “%@”.",
+                              @"External change reload failure title"),
+            self.fileURL.lastPathComponent],
+        NSLocalizedRecoverySuggestionErrorKey: NSLocalizedString(
+            @"Another application saved it in a text encoding other than UTF-8. The window still shows the text from before that change.",
+            @"External change reload failure explanation"),
+    };
+    NSError *explanation = [NSError errorWithDomain:readError.domain
+                                               code:readError.code
+                                           userInfo:info];
+    if (self.externalChangeReloadFailurePresenter)
+    {
+        self.externalChangeReloadFailurePresenter(explanation);
+        return;
+    }
+    [self presentError:explanation
+        modalForWindow:self.windowForSheet
+              delegate:nil
+    didPresentSelector:NULL
+           contextInfo:NULL];
+}
+
+- (void)presentExternalChangeAlertWithCompletion:(void (^)(BOOL shouldReload))completion
+{
+    // A process with no window has nobody to answer a prompt, so a modal session
+    // here would block the main thread for good. Answer it as "Keep": the one
+    // response that cannot lose unsaved work.
+    NSWindow *window = self.windowForSheet;
+    if (!window)
+    {
+        completion(NO);
+        return;
+    }
+
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = NSLocalizedString(
         @"File Modified Externally",
@@ -3338,50 +5621,132 @@ to link outside that scope.", \
     [alert addButtonWithTitle:NSLocalizedString(@"Discard", @"Discard changes button")];
     [alert addButtonWithTitle:NSLocalizedString(@"Keep", @"Keep local changes button")];
 
-    NSWindow *window = self.windowForSheet;
-    if (window)
-    {
-        [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
-            if (response == NSAlertFirstButtonReturn)
-            {
-                [self reloadFromDisk];
-            }
-            // If "Keep" - do nothing, user keeps their changes
-        }];
-    }
-    else
-    {
-        // Fallback to modal if no window (shouldn't happen)
-        NSModalResponse response = [alert runModal];
-        if (response == NSAlertFirstButtonReturn)
-        {
-            [self reloadFromDisk];
-        }
-    }
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+        // "Keep" reports NO, and the caller then leaves the editor alone.
+        completion(response == NSAlertFirstButtonReturn);
+    }];
 }
 
 - (void)reloadFromDisk
 {
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:self.fileURL.path error:nil];
     NSError *error = nil;
     NSData *data = [NSData dataWithContentsOfURL:self.fileURL options:0 error:&error];
     if (error || !data)
         return;
 
     // Read the new content
+    NSString *previousText = [self.markdown copy];
     if (![self readFromData:data ofType:self.fileType error:&error])
+    {
+        [self presentReloadFailureForReadError:error];
         return;
+    }
 
     // Update fileModificationDate to reflect the reloaded content
-    NSDictionary *attrs = [[NSFileManager defaultManager]
-        attributesOfItemAtPath:self.fileURL.path error:nil];
     if (attrs[NSFileModificationDate])
         self.fileModificationDate = attrs[NSFileModificationDate];
 
     // Clear the dirty state since we just loaded fresh content
     [self updateChangeCount:NSChangeCleared];
 
+    // The undo and redo stacks hold ranges into the text that was replaced,
+    // so start a fresh history, as -revertToContentsOfURL:ofType:error:
+    // does. A file rewritten with the same text keeps its history.
+    if (![self.markdown isEqualToString:previousText])
+        [self.undoManager removeAllActions];
+
     // Restart file watching (descriptor may have become stale)
     [self startFileWatching];
+}
+
+
+#pragma mark - Document zoom
+
+/**
+ * Re-apply preview page zoom after WebKit reloads its main frame.
+ */
+- (void)applyPreviewZoom
+{
+    [self scaleWebview];
+}
+
+/**
+ * Step the shared document zoom by one preset in the requested direction.
+ * @param direction +1 to zoom in, -1 to zoom out.
+ *
+ * If the current zoom matches a preset (within epsilon), step from that
+ * preset. Otherwise snap to the nearest preset on the requested side:
+ * zooming in snaps up to the smallest preset greater than the current
+ * value; zooming out snaps down to the largest preset less than current.
+ * Beeps when already at the bound.
+ */
+- (void)stepDocumentZoomDirection:(NSInteger)direction
+{
+    NSArray<NSNumber *> *levels = MPDocumentZoomLevels();
+    CGFloat current = self.preferences.documentZoomLevel;
+    if (current <= 0) current = 1.0;
+
+    // Find index of nearest preset to the current zoom.
+    NSUInteger nearestIdx = 0;
+    CGFloat bestDiff = CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < levels.count; i++)
+    {
+        CGFloat diff = fabs(levels[i].doubleValue - current);
+        if (diff < bestDiff)
+        {
+            bestDiff = diff;
+            nearestIdx = i;
+        }
+    }
+
+    NSInteger targetIdx;
+    const CGFloat eps = 1e-6;
+    if (fabs(levels[nearestIdx].doubleValue - current) < eps)
+    {
+        targetIdx = (NSInteger)nearestIdx + direction;
+    }
+    else if (direction > 0)
+    {
+        // Snap up to the smallest preset > current.
+        targetIdx = (NSInteger)nearestIdx;
+        if (levels[nearestIdx].doubleValue < current)
+            targetIdx++;
+    }
+    else
+    {
+        // Snap down to the largest preset < current.
+        targetIdx = (NSInteger)nearestIdx;
+        if (levels[nearestIdx].doubleValue > current)
+            targetIdx--;
+    }
+
+    if (targetIdx < 0 || targetIdx >= (NSInteger)levels.count)
+    {
+        NSBeep();
+        return;
+    }
+    self.preferences.documentZoomLevel = levels[(NSUInteger)targetIdx].doubleValue;
+}
+
+- (IBAction)selectDocumentZoom:(id)sender
+{
+    // Sender is an NSPopUpButton (toolbar) or NSMenuItem (future menu).
+    // Both carry the target level as an NSNumber in representedObject.
+    NSNumber *level = nil;
+    if ([sender isKindOfClass:[NSMenuItem class]])
+    {
+        level = [(NSMenuItem *)sender representedObject];
+    }
+    else if ([sender isKindOfClass:[NSPopUpButton class]])
+    {
+        level = [[(NSPopUpButton *)sender selectedItem] representedObject];
+    }
+    if ([level isKindOfClass:[NSNumber class]])
+    {
+        self.zoomMultiplier = level.doubleValue;
+    }
 }
 
 @end

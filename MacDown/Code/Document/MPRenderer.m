@@ -21,9 +21,10 @@
 
 // Warning: If the version of MathJax is ever updated, please check the status
 // of https://github.com/mathjax/MathJax/issues/548. If the fix has been merged
-// in to MathJax, then the WebResourceLoadDelegate can be removed from MPDocument
-// and MathJax.js can be removed from this project.
-static NSString * const kMPMathJaxCDN =
+// in to MathJax, then the MathJax.js redirect can be removed from MPDocument's
+// WebResourceLoadDelegate and MathJax.js can be removed from this project. The
+// delegate's font redirect still serves the bundled TeX fonts.
+NSString * const kMPMathJaxCDN =
     @"https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.3/MathJax.js"
     @"?config=TeX-AMS-MML_HTMLorMML";
 static NSString * const kMPPrismScriptDirectory = @"Prism/components";
@@ -31,6 +32,7 @@ static NSString * const kMPPrismThemeDirectory = @"Prism/themes";
 static NSString * const kMPPrismPluginDirectory = @"Prism/plugins";
 static size_t kMPRendererNestingLevel = SIZE_MAX;
 static int kMPRendererTOCLevel = 6;  // h1 to h6.
+static const NSTimeInterval kMPRendererLoadingPollInterval = 0.01;
 
 
 NS_INLINE NSURL *MPExtensionURL(NSString *name, NSString *extension)
@@ -93,6 +95,207 @@ NS_INLINE NSArray *MPPrismScriptURLsForLanguage(NSString *language)
     return urls;
 }
 
+// Lowercases a link reference label and collapses each run of whitespace
+// in it, so that labels Hoedown treats as the same label compare equal.
+NS_INLINE NSString *MPNormalizedLinkLabel(NSString *label)
+{
+    static NSRegularExpression *spaceRegex = nil;
+    static dispatch_once_t spaceToken;
+    dispatch_once(&spaceToken, ^{
+        spaceRegex = [[NSRegularExpression alloc] initWithPattern:@"\\s+"
+                                                          options:0
+                                                            error:NULL];
+    });
+    NSRange range = NSMakeRange(0, label.length);
+    label = [spaceRegex stringByReplacingMatchesInString:label options:0
+                                                   range:range
+                                            withTemplate:@" "];
+    return label.lowercaseString;
+}
+
+// The normalized labels of the link reference definitions ("[label]: url")
+// in text. With footnotes on, "[^label]:" defines a footnote instead.
+NS_INLINE NSSet *MPLinkReferenceLabels(NSString *text, BOOL footnotes)
+{
+    static NSRegularExpression *labelRegex = nil;
+    static dispatch_once_t labelToken;
+    dispatch_once(&labelToken, ^{
+        NSString *pattern = @"^\\x{FEFF}? {0,3}\\[([^\\]\\n]+)\\]:";
+        NSRegularExpressionOptions ops =
+            NSRegularExpressionAnchorsMatchLines;
+        labelRegex = [[NSRegularExpression alloc] initWithPattern:pattern
+                                                          options:ops
+                                                            error:NULL];
+    });
+
+    NSMutableSet *labels = [NSMutableSet set];
+    NSArray *matches = [labelRegex matchesInString:text options:0
+                                             range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *match in matches)
+    {
+        NSString *label = [text substringWithRange:[match rangeAtIndex:1]];
+        if (footnotes && [label hasPrefix:@"^"])
+            continue;
+        [labels addObject:MPNormalizedLinkLabel(label)];
+    }
+    return labels;
+}
+
+// Whether the nearest bracket before location, within its paragraph, is an
+// opening one. A blank line ends the paragraph.
+NS_INLINE BOOL MPFollowsOpenBracket(NSString *text, NSUInteger location)
+{
+    BOOL blankSoFar = NO;   // The line being scanned has only spaces or tabs.
+    for (NSUInteger i = location; i > 0; i--)
+    {
+        unichar c = [text characterAtIndex:i - 1];
+        if (c == '[')
+            return YES;
+        if (c == ']')
+            return NO;
+        if (c == '\n')
+        {
+            if (blankSoFar)
+                return NO;
+            blankSoFar = YES;
+        }
+        else if (c != ' ' && c != '\t')
+        {
+            blankSoFar = NO;
+        }
+    }
+    return NO;
+}
+
+// Ranges of fenced code at the margin, each from the start of the line
+// after the opening fence to the end of the closing fence line. A fence
+// opens a block only where Hoedown will see it at the start of a block
+// once the fence pass has run; the scan stops at the first fence that
+// doesn't, since pairing it would put every later block out of phase.
+// Fences indented by one to three spaces are ignored. A block left open at
+// the end of the text gives no range.
+NS_INLINE NSArray<NSValue *> *MPFencedCodeRanges(
+    NSString *text, int flags, NSRegularExpression *fenceRegex)
+{
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    if (!(flags & HOEDOWN_EXT_FENCED_CODE))
+        return ranges;
+
+    // The lookahead copies parse_codefence(): a line with another run of
+    // three fence characters after the info string is a code span.
+    static NSRegularExpression *lineRegex = nil;
+    static dispatch_once_t lineToken;
+    dispatch_once(&lineToken, ^{
+        NSString *pattern = @"^(`{3,}+(?![^\\n]*```)|~{3,}+(?![^\\n]*~~~))"
+                            @"([^\\n]*)$";
+        lineRegex = [[NSRegularExpression alloc]
+            initWithPattern:pattern
+                    options:NSRegularExpressionAnchorsMatchLines
+                      error:NULL];
+    });
+
+    NSCharacterSet *blanks =
+        [NSCharacterSet characterSetWithCharactersInString:@" \t"];
+    NSString *opener = nil;
+    NSUInteger contentStart = 0;
+    NSArray *lines = [lineRegex matchesInString:text options:0
+                                          range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *line in lines)
+    {
+        NSString *run = [text substringWithRange:[line rangeAtIndex:1]];
+        NSString *rest = [text substringWithRange:[line rangeAtIndex:2]];
+        if (opener)
+        {
+            // Hoedown closes on the same run, followed only by blanks.
+            if ([run isEqualToString:opener]
+                    && [rest stringByTrimmingCharactersInSet:blanks].length == 0)
+            {
+                NSRange range = NSMakeRange(
+                    contentStart, NSMaxRange(line.range) - contentStart);
+                [ranges addObject:[NSValue valueWithRange:range]];
+                opener = nil;
+            }
+            continue;
+        }
+
+        NSUInteger start = line.range.location;
+        if (start > 0)
+        {
+            NSRange previous =
+                [text lineRangeForRange:NSMakeRange(start - 1, 0)];
+            NSString *previousLine = [text substringWithRange:previous];
+            if ([previousLine stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]].length)
+            {
+                // Trusted only if the fence pass will separate the lines.
+                NSTextCheckingResult *pass = [fenceRegex
+                    firstMatchInString:text options:NSMatchingAnchored
+                                 range:NSMakeRange(previous.location,
+                                         text.length - previous.location)];
+                if (!pass || [pass rangeAtIndex:2].location != start)
+                    break;
+            }
+        }
+        opener = run;
+        contentStart = NSMaxRange(line.range) + 1;
+    }
+    return ranges;
+}
+
+// regex's replacements with template, except matches whose group 2 starts
+// inside one of ranges. Group 2 must be the line the replacement changes.
+// ranges must be ascending and disjoint.
+NS_INLINE NSString *MPReplaceMatchesOutsideRanges(
+    NSString *text, NSRegularExpression *regex, NSString *template,
+    NSArray<NSValue *> *ranges)
+{
+    NSMutableString *result = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger copied = 0, next = 0, count = ranges.count;
+    NSArray *matches = [regex matchesInString:text options:0
+                                        range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *match in matches)
+    {
+        NSUInteger location = [match rangeAtIndex:2].location;
+        while (next < count && NSMaxRange(ranges[next].rangeValue) <= location)
+            next++;
+        if (next < count && NSLocationInRange(location, ranges[next].rangeValue))
+            continue;
+        [result appendString:[text substringWithRange:
+            NSMakeRange(copied, match.range.location - copied)]];
+        [result appendString:[regex replacementStringForResult:match
+                                                      inString:text
+                                                        offset:0
+                                                      template:template]];
+        copied = NSMaxRange(match.range);
+    }
+    [result appendString:[text substringFromIndex:copied]];
+    return result;
+}
+
+// text with regex's replacements by template applied to each of ranges, each
+// range matched on its own. ranges must be ascending and disjoint.
+NS_INLINE NSString *MPReplaceMatchesInRanges(
+    NSString *text, NSRegularExpression *regex, NSString *template,
+    NSArray<NSValue *> *ranges)
+{
+    NSMutableString *result = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger copied = 0;
+    for (NSValue *value in ranges)
+    {
+        NSRange range = value.rangeValue;
+        NSString *part = [text substringWithRange:range];
+        [result appendString:[text substringWithRange:
+            NSMakeRange(copied, range.location - copied)]];
+        [result appendString:[regex
+            stringByReplacingMatchesInString:part options:0
+                                       range:NSMakeRange(0, part.length)
+                                withTemplate:template]];
+        copied = NSMaxRange(range);
+    }
+    [result appendString:[text substringFromIndex:copied]];
+    return result;
+}
+
 /**
  * Preprocess markdown to work around Hoedown parser limitations.
  *
@@ -102,11 +305,14 @@ NS_INLINE NSArray *MPPrismScriptURLsForLanguage(NSString *language)
  * - Issue #37: Square brackets in code blocks parsed as reference links
  * - Issue #25: Adjacent shortcut-style links not rendering correctly
  *
+ * The list and fence passes skip fenced blocks whose fences are at the margin
+ * and pair cleanly, and leave everything from the first fence line they can't
+ * place onward as it is.
+ *
  * KNOWN EDGE CASES (intentionally not handled for simplicity):
- * - Block elements inside existing code blocks may be incorrectly modified
  * - Blockquotes may need special handling
  */
-NS_INLINE NSString *MPPreprocessMarkdown(NSString *text)
+NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
 {
     if (!text.length)
         return text;
@@ -154,39 +360,94 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text)
     // Requires whitespace to avoid matching [text][ref] (explicit reference links).
     // Uses negative lookbehind (?<!\]) to avoid matching the ref part of [text][ref]
     // when it appears before another [ on a different line.
+    // The text holds no bracket. The lookahead captures the text of the
+    // bracket that follows, when that bracket closes.
     static NSRegularExpression *shortcutRegex = nil;
     static dispatch_once_t shortcutToken;
     dispatch_once(&shortcutToken, ^{
-        NSString *pattern = @"(?<!\\])\\[([^\\]]+)\\](\\s+)(?=\\[)";
+        NSString *pattern = @"(?<!\\])\\[([^\\[\\]]+)\\](\\s+)"
+                            @"(?=\\[(?:([^\\]]*)\\])?)";
         shortcutRegex = [[NSRegularExpression alloc] initWithPattern:pattern
                                                              options:0
                                                                error:NULL];
     });
 
+    // Reference-like lines (Issue #37)
+    // Matches a line Hoedown's is_ref() or is_footnote() could take for a
+    // definition: at most three spaces, then [id] and ": ". Inside fenced
+    // blocks that MPFencedCodeRanges places, a line needs only the colon.
+    static NSRegularExpression *referenceRegex = nil;
+    static NSRegularExpression *codeReferenceRegex = nil;
+    static dispatch_once_t referenceToken;
+    dispatch_once(&referenceToken, ^{
+        NSRegularExpressionOptions ops =
+            NSRegularExpressionAnchorsMatchLines;
+        referenceRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"^( {0,3}\\[[^\\]\\n]*\\]): "
+                    options:ops error:NULL];
+        codeReferenceRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"^( {0,3}\\[[^\\]\\n]*\\]):"
+                    options:ops error:NULL];
+    });
+
     NSString *result = text;
-    result = [listRegex stringByReplacingMatchesInString:result options:0
-                                                   range:NSMakeRange(0, result.length)
-                                            withTemplate:@"$1\n\n$2 "];
-    result = [fenceRegex stringByReplacingMatchesInString:result options:0
-                                                    range:NSMakeRange(0, result.length)
-                                             withTemplate:@"$1\n\n$2"];
+    result = MPReplaceMatchesOutsideRanges(
+        result, listRegex, @"$1\n\n$2 ",
+        MPFencedCodeRanges(result, flags, fenceRegex));
+    result = MPReplaceMatchesOutsideRanges(
+        result, fenceRegex, @"$1\n\n$2",
+        MPFencedCodeRanges(result, flags, fenceRegex));
 
     // Issue #25: Convert shortcut links to explicit form when followed by [
-    result = [shortcutRegex stringByReplacingMatchesInString:result options:0
-                                                       range:NSMakeRange(0, result.length)
-                                                withTemplate:@"[$1][]$2"];
+    // A match is left as typed when no link reference is involved: its text
+    // is on one line and is not a reference label, neither is the text of
+    // the bracket that follows, and no bracket is open before it. Hoedown
+    // would render the [] as text there.
+    NSSet *labels = MPLinkReferenceLabels(
+        result, (flags & HOEDOWN_EXT_FOOTNOTES) != 0);
+    NSMutableString *rewritten = [result mutableCopy];
+    NSArray *shortcuts =
+        [shortcutRegex matchesInString:result options:0
+                                 range:NSMakeRange(0, result.length)];
+    for (NSTextCheckingResult *match in [shortcuts reverseObjectEnumerator])
+    {
+        NSRange textRange = [match rangeAtIndex:1];
+        NSRange nextRange = [match rangeAtIndex:3];
+        NSString *label = [result substringWithRange:textRange];
+        // char_link() handles [^…] as a footnote reference and never reads
+        // the bracket after it.
+        if ((flags & HOEDOWN_EXT_FOOTNOTES) && [label hasPrefix:@"^"])
+            continue;
+        NSString *next = nil;
+        if (nextRange.location != NSNotFound)
+            next = [result substringWithRange:nextRange];
+
+        BOOL isReference =
+            [labels containsObject:MPNormalizedLinkLabel(label)]
+            || (next && [labels containsObject:MPNormalizedLinkLabel(next)]);
+        if (!isReference
+                && [label rangeOfString:@"\n"].location == NSNotFound
+                && !MPFollowsOpenBracket(result, match.range.location))
+            continue;
+        [rewritten insertString:@"[]" atIndex:NSMaxRange(textRange) + 1];
+    }
+    result = rewritten;
 
     // Issue #37: Break reference link pattern inside fenced code blocks.
     // Hoedown's is_ref() matches [id]: patterns before code blocks are parsed.
-    // Insert zero-width space between ] and : to prevent matching.
-    NSMutableString *mut = [result mutableCopy];
+    // Insert zero-width space between ] and : on the lines it could match.
+    NSMutableString *mut = [MPReplaceMatchesInRanges(
+        result, codeReferenceRegex, @"$1\u200B:",
+        MPFencedCodeRanges(result, flags, fenceRegex)) mutableCopy];
     NSArray *blocks = [blockRegex matchesInString:mut options:0
                                             range:NSMakeRange(0, mut.length)];
     for (NSTextCheckingResult *match in [blocks reverseObjectEnumerator]) {
         NSRange contentRange = [match rangeAtIndex:3];
         NSString *content = [mut substringWithRange:contentRange];
-        content = [content stringByReplacingOccurrencesOfString:@"]: "
-                                                     withString:@"]\u200B: "];
+        NSRange range = NSMakeRange(0, content.length);
+        content = [referenceRegex
+            stringByReplacingMatchesInString:content options:0 range:range
+                                withTemplate:@"$1\u200B: "];
         [mut replaceCharactersInRange:contentRange withString:content];
     }
     return mut;
@@ -197,7 +458,7 @@ NS_INLINE NSString *MPHTMLFromMarkdown(
     hoedown_renderer *htmlRenderer, hoedown_renderer *tocRenderer)
 {
     // Preprocess markdown for Hoedown compatibility (Issues #254, #36, #37)
-    text = MPPreprocessMarkdown(text);
+    text = MPPreprocessMarkdown(text, flags);
 
     NSData *inputData = [text dataUsingEncoding:NSUTF8StringEncoding];
     hoedown_document *document = hoedown_document_new(
@@ -234,9 +495,11 @@ NS_INLINE NSString *MPHTMLFromMarkdown(
                                                               error:NULL];
         });
         NSRange replaceRange = NSMakeRange(0, result.length);
+        NSString *tocTemplate =
+            [NSRegularExpression escapedTemplateForString:toc];
         result = [tocRegex stringByReplacingMatchesInString:result options:0
                                                       range:replaceRange
-                                               withTemplate:toc];
+                                               withTemplate:tocTemplate];
         hoedown_document_free(document);
         hoedown_buffer_free(ob);
     }
@@ -423,11 +686,17 @@ NS_INLINE hoedown_renderer *MPCreateHTMLRenderer(MPRenderer *renderer, int tocLe
         flags, tocLevel);
     htmlRenderer->blockcode = hoedown_patch_render_blockcode;
     htmlRenderer->listitem = hoedown_patch_render_listitem;
+    htmlRenderer->header = hoedown_patch_render_header;
+    if (flags & HOEDOWN_HTML_HIDE_HORIZONTAL_RULES)
+        htmlRenderer->hrule = hoedown_patch_render_hrule_hidden;
+    htmlRenderer->table_header = hoedown_patch_render_table_header;
 
     hoedown_html_renderer_state_extra *extra =
         hoedown_malloc(sizeof(hoedown_html_renderer_state_extra));
     extra->language_addition = language_addition;
     extra->owner = (__bridge void *)renderer;
+    extra->checkbox_index = 0;
+    extra->checkbox_states = NULL;
 
     ((hoedown_html_renderer_state *)htmlRenderer->opaque)->opaque = extra;
     return htmlRenderer;
@@ -484,31 +753,67 @@ NS_INLINE NSString *MPEscapeHTMLText(NSString *value)
     return escaped;
 }
 
+/**
+ * Origin of kMPMathJaxCDN as a CSP source expression, e.g.
+ * "https://cdnjs.cloudflare.com".
+ *
+ * MathJax resolves its configuration, jax and fonts against the script
+ * element's own src, so every one of them comes from this origin. Deriving the
+ * source expression from the URL keeps the policy from drifting away from the
+ * URL actually loaded when the CDN changes.
+ */
+NS_INLINE NSString *MPMathJaxCDNOrigin(void)
+{
+    NSURLComponents *cdn = [NSURLComponents componentsWithString:kMPMathJaxCDN];
+    NSCAssert(cdn.scheme.length && cdn.host.length,
+              @"kMPMathJaxCDN must carry a scheme and host");
+    if (cdn.port)
+    {
+        return [NSString stringWithFormat:@"%@://%@:%@",
+                                          cdn.scheme, cdn.host, cdn.port];
+    }
+    return [NSString stringWithFormat:@"%@://%@", cdn.scheme, cdn.host];
+}
+
 NS_INLINE NSString *MPPreviewContentSecurityPolicy(void)
 {
     // MathJax 2.x relies on eval/new Function during startup, and bundled
     // preview libraries inject inline styles while rendering annotated output.
-    return @"default-src 'none'; "
-           @"base-uri 'none'; "
-           @"form-action 'none'; "
-           @"object-src 'none'; "
-           @"frame-src 'none'; "
-           @"img-src data: file: http: https:; "
-           @"media-src data: file: http: https:; "
-           @"style-src 'self' 'unsafe-inline' file:; "
-           @"font-src data: file:; "
-           @"connect-src http: https:; "
-           @"script-src 'self' file: https://cdnjs.cloudflare.com 'unsafe-eval'";
+    //
+    // Issue #341: img-src and media-src must keep data:, file:, http: and
+    // https: allowed. Dropping any scheme silently breaks image rendering for
+    // that source — the <img> container still lays out, but the bits never
+    // load. MPImageRenderingTests pins this contract; update it deliberately
+    // if you tighten the policy.
+    //
+    // font-src carries the MathJax origin for the same reason script-src does:
+    // MathJax requests the TeX faces from it. MPDocument serves the bundled
+    // faces from file:; the origin covers any face the bundle lacks, which
+    // blocked would make the HTML-CSS output jax stall for its web-font timeout
+    // and then fall back to bitmap image fonts.
+    NSString *mathJax = MPMathJaxCDNOrigin();
+    return [NSString stringWithFormat:
+            @"default-src 'none'; "
+            @"base-uri 'none'; "
+            @"form-action 'none'; "
+            @"object-src 'none'; "
+            @"frame-src 'none'; "
+            @"img-src data: file: http: https:; "
+            @"media-src data: file: http: https:; "
+            @"style-src 'self' 'unsafe-inline' file:; "
+            @"font-src data: file: %@; "
+            @"connect-src http: https:; "
+            @"script-src 'self' file: %@ 'unsafe-eval'", mathJax, mathJax];
 }
 
 NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
 {
     NSString *csp = MPEscapeHTMLAttribute(MPPreviewContentSecurityPolicy());
-    NSString *token = MPEscapeHTMLAttribute(checkboxBridgeToken);
+    NSString *checkboxToken = MPEscapeHTMLAttribute(checkboxBridgeToken);
     return [NSString stringWithFormat:
         @"<meta http-equiv=\"Content-Security-Policy\" content=\"%@\">\n"
          "<meta name=\"macdown-checkbox-token\" content=\"%@\">",
-        csp, token];
+        csp, checkboxToken];
 }
 
 
@@ -678,19 +983,25 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
         NSURL *url = MPExtensionURL(@"tasklist", @"js");
         [scripts addObject:[MPScript javaScriptWithURL:url]];
     }
+    {
+        NSURL *url = MPExtensionURL(@"table-resize", @"js");
+        [scripts addObject:[MPScript javaScriptWithURL:url]];
+    }
     if ([d rendererHasSyntaxHighlighting:self])
     {
         [scripts addObjectsFromArray:self.prismScripts];
-        // mermaid
-        if ([d rendererHasMermaid:self])
-        {
-            [scripts addObjectsFromArray:self.mermaidScripts];
-        }
-        // graphviz
-        if ([d rendererHasGraphviz:self])
-        {
-            [scripts addObjectsFromArray:self.graphvizScripts];
-        }
+    }
+    // Mermaid and Graphviz render from the language-* class (always
+    // emitted) via their own init scripts; they do not depend on Prism.
+    // Keep them out of the syntax-highlighting gate so diagrams render
+    // even when syntax highlighting is off (GitHub issue #533).
+    if ([d rendererHasMermaid:self])
+    {
+        [scripts addObjectsFromArray:self.mermaidScripts];
+    }
+    if ([d rendererHasGraphviz:self])
+    {
+        [scripts addObjectsFromArray:self.graphvizScripts];
     }
     if ([d rendererHasMathJax:self])
         [scripts addObjectsFromArray:self.mathjaxScripts];
@@ -711,14 +1022,20 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
         // Parse in backgound
         [self parseMarkdown:markdown];
         
-        // Wait untils is renderer has finished loading OR until the maxDelay has passed
-        // This should result in overall faster update times
-        NSDate *start = [NSDate date];
-        __block BOOL rendererIsLoading = true;
-        while (rendererIsLoading || [start timeIntervalSinceNow] >= maxDelay) {
+        // Wait until the preview has finished loading, or until maxDelay
+        // has passed, whichever comes first.
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:maxDelay];
+        NSTimeInterval remaining;
+        while ((remaining = [deadline timeIntervalSinceNow]) > 0)
+        {
+            __block BOOL rendererIsLoading = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 rendererIsLoading = [self.dataSource rendererLoading];
             });
+            if (!rendererIsLoading)
+                break;
+            [NSThread sleepForTimeInterval:
+                MIN(kMPRendererLoadingPollInterval, remaining)];
         }
         
         // Render on main thread
@@ -753,10 +1070,6 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
 - (void)parseMarkdown:(NSString *)markdown {
     [self.currentLanguages removeAllObjects];
 
-    // Reset checkbox index counter for interactive checkbox support.
-    // Related to GitHub issue #269.
-    hoedown_patch_reset_checkbox_index();
-    
     id<MPRendererDelegate> delegate = self.delegate;
     int extensions = [delegate rendererExtensions:self];
     BOOL smartypants = [delegate rendererHasSmartyPants:self];
@@ -787,6 +1100,44 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
     self.frontMatter = hasFrontMatter;
 }
 
+- (NSString *)checkboxProbeHTMLForMarkdown:(NSString *)markdown
+                                    states:(NSString **)states
+{
+    id<MPRendererDelegate> delegate = self.delegate;
+    if ([delegate rendererDetectsFrontMatter:self])
+    {
+        NSUInteger offset = 0;
+        [markdown frontMatter:&offset];
+        markdown = [markdown substringFromIndex:offset];
+    }
+
+    hoedown_renderer *htmlRenderer = MPCreateHTMLRenderer(self, 0);
+    hoedown_html_renderer_state *state = htmlRenderer->opaque;
+    hoedown_html_renderer_state_extra *extra = state->opaque;
+    state->flags |= HOEDOWN_HTML_USE_TASK_LIST;
+    // Without this the block code callback adds to currentLanguages, which
+    // a parse on the queue may be using.
+    extra->language_addition = NULL;
+    extra->checkbox_states = hoedown_buffer_new(16);
+
+    // No TOC and no SmartyPants: both are made from this same parse, and
+    // neither changes which list items are checkboxes.
+    NSString *html = MPHTMLFromMarkdown(
+        markdown, [delegate rendererExtensions:self], NO, nil,
+        htmlRenderer, NULL);
+    if (states)
+    {
+        *states = [[NSString alloc]
+            initWithBytes:extra->checkbox_states->data
+                   length:extra->checkbox_states->size
+                 encoding:NSASCIIStringEncoding];
+    }
+
+    hoedown_buffer_free(extra->checkbox_states);
+    MPFreeHTMLRenderer(htmlRenderer);
+    return html;
+}
+
 - (void)renderIfPreferencesChanged
 {
     BOOL changed = NO;
@@ -815,22 +1166,32 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
     id<MPRendererDelegate> delegate = self.delegate;
 
     NSString *body = self.currentHtml;
-    if (self.resourceTimestamps.count > 0)
-    {
-        NSURL *baseURL = nil;
-        if ([delegate respondsToSelector:@selector(rendererBaseURL:)])
-            baseURL = [delegate rendererBaseURL:self];
-        if (baseURL)
-            body = MPApplyCacheBusting(body, self.resourceTimestamps, baseURL);
-    }
+    NSString *previewBody = body ?: @"";
 
     NSString *title = [self.dataSource rendererHTMLTitle:self];
     if (!self.checkboxBridgeToken.length)
         self.checkboxBridgeToken = NSUUID.UUID.UUIDString;
     NSString *headTags = MPPreviewHeadTags(self.checkboxBridgeToken);
     NSString *html = MPGetHTML(
-        title, headTags, body, self.stylesheets, MPAssetFullLink,
+        title, headTags, previewBody,
+        self.stylesheets, MPAssetFullLink,
         self.scripts, MPAssetFullLink);
+
+    // Issue #110 / #318: Apply cache-busting version stamps to local resource
+    // URLs. Run this over the full document — not just the <body> — so that
+    // edited style/theme CSS <link> tags in <head> also get a fresh URL that
+    // the legacy WebView cannot serve from its by-URL resource cache. Only
+    // paths with a recorded timestamp are stamped; bundled CSS and other
+    // untracked resources pass through unchanged.
+    if (self.resourceTimestamps.count > 0)
+    {
+        NSURL *baseURL = nil;
+        if ([delegate respondsToSelector:@selector(rendererBaseURL:)])
+            baseURL = [delegate rendererBaseURL:self];
+        if (baseURL)
+            html = MPApplyCacheBusting(html, self.resourceTimestamps, baseURL);
+    }
+
     [delegate renderer:self didProduceHTMLOutput:html];
 
     self.styleName = [delegate rendererStyleName:self];
@@ -847,6 +1208,19 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
 {
     if (path)
         self.resourceTimestamps[path] = @(timestamp);
+}
+
+- (NSTimeInterval)bumpTimestampForResourcePath:(NSString *)path
+{
+    // A timestamp reaches the URL as whole seconds, so a second one recorded
+    // in the same second would leave the URL, and the cached resource, as
+    // they were.
+    NSTimeInterval timestamp = floor([[NSDate date] timeIntervalSince1970]);
+    NSNumber *previous = path ? self.resourceTimestamps[path] : nil;
+    if (previous && timestamp <= floor(previous.doubleValue))
+        timestamp = floor(previous.doubleValue) + 1;
+    [self setTimestamp:timestamp forResourcePath:path];
+    return timestamp;
 }
 
 - (void)clearResourceTimestamps
@@ -873,15 +1247,20 @@ NS_INLINE NSString *MPPreviewHeadTags(NSString *checkboxBridgeToken)
         scriptsOption = MPAssetEmbedded;
         [styles addObjectsFromArray:self.prismStylesheets];
         [scripts addObjectsFromArray:self.prismScripts];
-        if ([self.delegate rendererHasMermaid:self])
-        {
-            [scripts addObjectsFromArray:self.mermaidScripts];
-        }
-        if ([self.delegate rendererHasGraphviz:self])
-        {
-            [scripts addObjectsFromArray:self.graphvizScripts];
-        }
-
+    }
+    // Mermaid and Graphviz render from the language-* class (always
+    // emitted) via their own init scripts; they do not depend on Prism.
+    // Keep them out of the highlighting gate so diagrams export even
+    // when syntax highlighting is off (GitHub issue #541).
+    if ([self.delegate rendererHasMermaid:self])
+    {
+        scriptsOption = MPAssetEmbedded;
+        [scripts addObjectsFromArray:self.mermaidScripts];
+    }
+    if ([self.delegate rendererHasGraphviz:self])
+    {
+        scriptsOption = MPAssetEmbedded;
+        [scripts addObjectsFromArray:self.graphvizScripts];
     }
     if ([self.delegate rendererHasMathJax:self])
     {

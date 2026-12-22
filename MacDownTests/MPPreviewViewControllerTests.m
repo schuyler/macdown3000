@@ -146,8 +146,10 @@
     // Verify the handler IS called, just not synchronously.
     // This confirms the deferred path (WKWebView navigation + delegate callback) works end-to-end.
     //
-    // MPTestWKWebView fires didFinishNavigation: via dispatch_async, so this completes
-    // in one run-loop turn without requiring the XPC web content process.
+    // MPTestWKWebView fires didFinishNavigation: via dispatch_async, without requiring
+    // the XPC web content process. The timeout is still generous: this is the first
+    // WKWebView in the test process, and on macos-26 runners WebKit's first-use setup
+    // can hold up the main queue for over 2 seconds (#747).
 
     NSString *tempDir = NSTemporaryDirectory();
     NSString *tempFile = [tempDir stringByAppendingPathComponent:@"test_ql_async.md"];
@@ -169,7 +171,7 @@
         [expectation fulfill];
     }];
 
-    [self waitForExpectations:@[expectation] timeout:2.0];
+    [self waitForExpectations:@[expectation] timeout:10.0];
 }
 
 

@@ -55,7 +55,7 @@
 - (id)frontMatter:(NSUInteger *)contentOffset
 {
     static NSString *pattern =
-        @"^-{3}[\r\n]+(.*?[\r\n]+)((?:-{3})|(?:\\.{3}))";
+        @"^-{3}[\r\n]+(.*?[\r\n]+)((?:-{3})|(?:\\.{3}))[ \t]*(?=[\r\n]|$)";
     NSRegularExpressionOptions op = NSRegularExpressionDotMatchesLineSeparators;
     NSRegularExpression *regex =
         [NSRegularExpression regularExpressionWithPattern:pattern
@@ -70,17 +70,6 @@
         return nil;
     }
 
-    NSString *frontMatter = [self substringWithRange:[result rangeAtIndex:1]];
-    NSArray *objects =
-        [YAMLSerialization objectsWithYAMLString:frontMatter
-                                         options:kYAMLReadOptionStringScalars
-                                           error:NULL];
-    if (!objects.count)
-    {
-        if (contentOffset)
-            *contentOffset = 0;
-        return nil;
-    }
     if (contentOffset)
     {
         NSUInteger offset = NSMaxRange([result rangeAtIndex:0]);
@@ -95,6 +84,13 @@
         }
         *contentOffset = offset;
     }
+    NSString *frontMatter = [self substringWithRange:[result rangeAtIndex:1]];
+    NSArray *objects =
+        [YAMLSerialization objectsWithYAMLString:frontMatter
+                                         options:kYAMLReadOptionStringScalars
+                                           error:NULL];
+    if (!objects.count)
+        return nil;
     return objects[0];
 }
 

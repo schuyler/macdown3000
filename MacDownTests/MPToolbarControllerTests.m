@@ -11,10 +11,50 @@
 #import <XCTest/XCTest.h>
 #import "MPToolbarController.h"
 
-// Expose the segmented-control action method to the test target; it is not
-// part of the public header but is callable via dynamic dispatch.
+// Expose internal action methods to the test target; they are not part of
+// the public header but are callable via dynamic dispatch.
 @interface MPToolbarController (MPToolbarControllerTests)
 - (void)selectedToolbarItemGroupItem:(NSSegmentedControl *)sender;
+- (void)standaloneToolbarItemClicked:(NSButton *)sender;
+- (void)dropdownMenuItemClicked:(NSMenuItem *)sender;
+@end
+
+
+// Lightweight mock that records which selectors were invoked on it.
+// Used to verify toolbar dispatch reaches the document with the correct action.
+@interface MPToolbarDispatchRecorder : NSObject
+@property (nonatomic, strong) NSMutableArray<NSString *> *invokedSelectors;
+@end
+
+@implementation MPToolbarDispatchRecorder
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _invokedSelectors = [NSMutableArray array];
+    }
+    return self;
+}
+
+// Accept any message and record its selector name.
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+    // Return a signature for a method that takes one object argument (sender).
+    return [NSMethodSignature signatureWithObjCTypes:"v@:@"];
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+    [self.invokedSelectors addObject:NSStringFromSelector(anInvocation.selector)];
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector
+{
+    // Claim to respond to any selector so performSelector: dispatch proceeds.
+    return YES;
+}
+
 @end
 
 @interface MPToolbarControllerTests : XCTestCase
@@ -91,6 +131,7 @@
         @"code",
         @"link",
         @"image",
+        @"table",
         @"copy-html",
         @"comment",
         @"highlight",
@@ -107,10 +148,10 @@
 - (void)testAllowedIdentifiersTotalCount
 {
     NSArray *allowed = [self.controller toolbarAllowedItemIdentifiers:nil];
-    // 13 custom + 3 system (flexible space, space, separator)
-    XCTAssertEqual(allowed.count, 16,
-                   @"Allowed identifiers should have 16 items: "
-                   @"13 custom + flexible space + space + separator");
+    // 15 custom + 3 system (flexible space, space, separator)
+    XCTAssertEqual(allowed.count, 18,
+                   @"Allowed identifiers should have 17 items: "
+                   @"14 custom + flexible space + space + separator");
 }
 
 - (void)testAllowedIdentifiersOrderCustomItemsFirst
@@ -126,6 +167,7 @@
         @"code",
         @"link",
         @"image",
+        @"table",
         @"copy-html",
         @"comment",
         @"highlight",
@@ -213,6 +255,7 @@
         @"code",
         @"link",
         @"image",
+        @"table",
         @"copy-html",
         @"comment",
         @"highlight",
@@ -229,8 +272,8 @@
 - (void)testSelectableIdentifiersCount
 {
     NSArray *selectable = [self.controller toolbarSelectableItemIdentifiers:nil];
-    XCTAssertEqual(selectable.count, 13,
-                   @"Selectable identifiers should have exactly 13 items (custom only, no system items)");
+    XCTAssertEqual(selectable.count, 15,
+                   @"Selectable identifiers should have exactly 15 items (custom only, no system items)");
 }
 
 - (void)testSelectableIdentifiersAcceptsNilToolbar
@@ -275,6 +318,7 @@
         @"code",
         @"link",
         @"image",
+        @"table",
         @"copy-html",
         @"layout"
     ];
@@ -303,8 +347,8 @@
 - (void)testDefaultIdentifiersTotalCount
 {
     NSArray *defaults = [self.controller toolbarDefaultItemIdentifiers:nil];
-    XCTAssertEqual(defaults.count, 15,
-                   @"Default toolbar should have 15 items: 10 custom + 5 flexible spaces");
+    XCTAssertEqual(defaults.count, 17,
+                   @"Default toolbar should have 17 items: 12 custom + 5 flexible spaces");
 }
 
 - (void)testDefaultIdentifiersDoNotContainFixedSpaces
@@ -330,10 +374,12 @@
         NSToolbarFlexibleSpaceItemIdentifier,
         @"link",
         @"image",
+        @"table",
         NSToolbarFlexibleSpaceItemIdentifier,
         @"copy-html",
         NSToolbarFlexibleSpaceItemIdentifier,
-        @"layout"
+        @"layout",
+        @"document-zoom"
     ];
 
     XCTAssertEqual(defaults.count, expected.count,
@@ -366,6 +412,7 @@
         @"code",
         @"link",
         @"image",
+        @"table",
         @"copy-html",
         @"comment",
         @"highlight",
@@ -394,6 +441,7 @@
         @"code",
         @"link",
         @"image",
+        @"table",
         @"copy-html",
         @"comment",
         @"highlight",
@@ -726,5 +774,369 @@
                      @"group identifier and in-bounds selected segment");
 }
 
+
+#pragma mark - Grouped Toolbar Item Dispatch Tests (Issue #566)
+
+- (void)testGroupedDispatchAllActionMappings
+{
+    // Verify every grouped/segmented toolbar item dispatches the correct
+    // action. Keyed by (group identifier, segment index, segment count)
+    // since that's what selectedToolbarItemGroupItem: actually receives
+    // from a segmented control's identifier and selectedSegment -- the 10
+    // individual subitem identifiers (e.g. "bold") are not independently
+    // reachable via toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:.
+    NSArray<NSArray *> *expectedMappings = @[
+        @[@"indent-group", @0, @2, @"unindent:"],
+        @[@"indent-group", @1, @2, @"indent:"],
+        @[@"text-formatting-group", @0, @3, @"toggleStrong:"],
+        @[@"text-formatting-group", @1, @3, @"toggleEmphasis:"],
+        @[@"text-formatting-group", @2, @3, @"toggleUnderline:"],
+        @[@"heading-group", @0, @3, @"convertToH1:"],
+        @[@"heading-group", @1, @3, @"convertToH2:"],
+        @[@"heading-group", @2, @3, @"convertToH3:"],
+        @[@"list-group", @0, @2, @"toggleUnorderedList:"],
+        @[@"list-group", @1, @2, @"toggleOrderedList:"],
+    ];
+
+    for (NSArray *mapping in expectedMappings) {
+        NSString *groupIdentifier = mapping[0];
+        NSInteger segmentIndex = [mapping[1] integerValue];
+        NSInteger segmentCount = [mapping[2] integerValue];
+        NSString *expectedAction = mapping[3];
+
+        MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+        self.controller.document = (MPDocument *)recorder;
+
+        NSSegmentedControl *sender = [[NSSegmentedControl alloc] init];
+        sender.identifier = groupIdentifier;
+        sender.segmentCount = segmentCount;
+        sender.selectedSegment = segmentIndex;
+
+        [self.controller selectedToolbarItemGroupItem:sender];
+
+        XCTAssertTrue([recorder.invokedSelectors containsObject:expectedAction],
+                      @"selectedToolbarItemGroupItem: with group '%@' segment %ld "
+                      @"should dispatch %@ to the document. Got: %@",
+                      groupIdentifier, (long)segmentIndex, expectedAction,
+                      recorder.invokedSelectors);
+    }
+}
+
+- (void)testGroupedDispatchWithNoDocumentDoesNotCrash
+{
+    NSSegmentedControl *sender = [[NSSegmentedControl alloc] init];
+    sender.identifier = @"indent-group";
+    sender.segmentCount = 2;
+    sender.selectedSegment = 0;
+
+    XCTAssertNoThrow([self.controller selectedToolbarItemGroupItem:sender],
+                     @"selectedToolbarItemGroupItem: must not crash when document is nil");
+}
+
+- (void)testGroupedToolbarItemGroupsTargetToolbarController
+{
+    // Pins the wiring: each group's view must be an NSSegmentedControl
+    // targeting the toolbar controller via selectedToolbarItemGroupItem:,
+    // with its identifier matching the group identifier the dispatch
+    // lookup keys on. Guards against a future refactor silently breaking
+    // this again.
+    NSArray *groupIdentifiers = @[@"indent-group", @"text-formatting-group",
+                                   @"heading-group", @"list-group"];
+
+    for (NSString *identifier in groupIdentifiers) {
+        NSToolbarItem *item = [self.controller toolbar:nil
+                                 itemForItemIdentifier:identifier
+                             willBeInsertedIntoToolbar:YES];
+        XCTAssertTrue([item.view isKindOfClass:[NSSegmentedControl class]],
+                      @"Group '%@' view should be an NSSegmentedControl", identifier);
+
+        NSSegmentedControl *segmentedControl = (NSSegmentedControl *)item.view;
+        XCTAssertEqual(segmentedControl.target, self.controller,
+                       @"Group '%@' segmented control must target the toolbar controller",
+                       identifier);
+        XCTAssertEqual(segmentedControl.action, @selector(selectedToolbarItemGroupItem:),
+                       @"Group '%@' segmented control must use selectedToolbarItemGroupItem:",
+                       identifier);
+        XCTAssertEqualObjects(segmentedControl.identifier, identifier,
+                              @"Group '%@' segmented control identifier must match the "
+                              @"group identifier the dispatch lookup keys on", identifier);
+    }
+}
+
+
+#pragma mark - Standalone Toolbar Item Dispatch Tests (Issue #278)
+
+- (void)testStandaloneButtonsTargetToolbarController
+{
+    // Standalone buttons must target the toolbar controller so actions
+    // dispatch correctly regardless of which pane has focus.
+    NSArray *standaloneIdentifiers = @[
+        @"blockquote", @"code", @"link", @"image", @"table",
+        @"copy-html", @"comment", @"highlight", @"strikethrough"
+    ];
+
+    for (NSString *identifier in standaloneIdentifiers) {
+        NSToolbarItem *item = [self.controller toolbar:nil
+                                 itemForItemIdentifier:identifier
+                             willBeInsertedIntoToolbar:YES];
+        NSButton *button = (NSButton *)item.view;
+        XCTAssertEqual(button.target, self.controller,
+                       @"Standalone button '%@' must target the toolbar controller, "
+                       @"not nil or the document (which is nil during init)",
+                       identifier);
+    }
+}
+
+- (void)testStandaloneButtonsUseDispatchAction
+{
+    // Standalone buttons must use the dispatch selector, not the
+    // document action directly.
+    NSArray *standaloneIdentifiers = @[
+        @"blockquote", @"code", @"link", @"image", @"table",
+        @"copy-html", @"comment", @"highlight", @"strikethrough"
+    ];
+
+    SEL expectedAction = @selector(standaloneToolbarItemClicked:);
+    for (NSString *identifier in standaloneIdentifiers) {
+        NSToolbarItem *item = [self.controller toolbar:nil
+                                 itemForItemIdentifier:identifier
+                             willBeInsertedIntoToolbar:YES];
+        NSButton *button = (NSButton *)item.view;
+        XCTAssertEqual(button.action, expectedAction,
+                       @"Standalone button '%@' must use standaloneToolbarItemClicked: action",
+                       identifier);
+    }
+}
+
+- (void)testStandaloneButtonsHaveIdentifierSet
+{
+    // Each standalone button needs an identifier so the dispatch method
+    // can look up the intended action.
+    NSArray *standaloneIdentifiers = @[
+        @"blockquote", @"code", @"link", @"image", @"table",
+        @"copy-html", @"comment", @"highlight", @"strikethrough"
+    ];
+
+    for (NSString *identifier in standaloneIdentifiers) {
+        NSToolbarItem *item = [self.controller toolbar:nil
+                                 itemForItemIdentifier:identifier
+                             willBeInsertedIntoToolbar:YES];
+        NSButton *button = (NSButton *)item.view;
+        XCTAssertEqualObjects(button.identifier, identifier,
+                              @"Standalone button '%@' must have its identifier set "
+                              @"for action lookup during dispatch",
+                              identifier);
+    }
+}
+
+- (void)testStandaloneDispatchAllActionMappings
+{
+    // Verify every standalone identifier dispatches the correct action.
+    NSDictionary *expectedMappings = @{
+        @"blockquote":     @"toggleBlockquote:",
+        @"code":           @"toggleInlineCode:",
+        @"link":           @"toggleLink:",
+        @"image":          @"toggleImage:",
+        @"table":          @"insertTable:",
+        @"copy-html":      @"copyHtml:",
+        @"comment":        @"toggleComment:",
+        @"highlight":      @"toggleHighlight:",
+        @"strikethrough":  @"toggleStrikethrough:",
+    };
+
+    for (NSString *identifier in expectedMappings) {
+        NSString *expectedAction = expectedMappings[identifier];
+        MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+        self.controller.document = (MPDocument *)recorder;
+
+        NSButton *fakeButton = [[NSButton alloc] init];
+        fakeButton.identifier = identifier;
+
+        [self.controller standaloneToolbarItemClicked:fakeButton];
+
+        XCTAssertTrue([recorder.invokedSelectors containsObject:expectedAction],
+                      @"standaloneToolbarItemClicked: with identifier '%@' "
+                      @"should dispatch %@ to the document. Got: %@",
+                      identifier, expectedAction, recorder.invokedSelectors);
+    }
+}
+
+- (void)testStandaloneDispatchWithNoDocumentDoesNotCrash
+{
+    // With no document set, dispatch should silently do nothing.
+    NSButton *fakeButton = [[NSButton alloc] init];
+    fakeButton.identifier = @"table";
+
+    XCTAssertNoThrow([self.controller standaloneToolbarItemClicked:fakeButton],
+                     @"standaloneToolbarItemClicked: must not crash when document is nil");
+}
+
+- (void)testStandaloneDispatchWithUnknownIdentifierDoesNotCrash
+{
+    MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+    self.controller.document = (MPDocument *)recorder;
+
+    NSButton *fakeButton = [[NSButton alloc] init];
+    fakeButton.identifier = @"nonexistent-item";
+
+    XCTAssertNoThrow([self.controller standaloneToolbarItemClicked:fakeButton],
+                     @"standaloneToolbarItemClicked: must not crash for unknown identifier");
+    XCTAssertEqual(recorder.invokedSelectors.count, 0,
+                   @"No action should be dispatched for unknown identifier");
+}
+
+
+#pragma mark - Dropdown Menu Item Dispatch Tests (Issue #278)
+
+- (void)testDropdownMenuItemsTargetToolbarController
+{
+    // Dropdown menu items must target the toolbar controller, not the
+    // document (which is nil during init).
+    NSToolbarItem *layoutItem = [self.controller toolbar:nil
+                                   itemForItemIdentifier:@"layout"
+                               willBeInsertedIntoToolbar:YES];
+    NSPopUpButton *popup = (NSPopUpButton *)layoutItem.view;
+
+    // Guard: the popup must have real menu items beyond the dummy icon at index 0.
+    XCTAssertGreaterThan(popup.numberOfItems, 1,
+                         @"Layout popup must have menu items beyond the dummy icon item");
+
+    // Skip item 0 (the dummy icon item); real menu items start at index 1.
+    for (NSInteger i = 1; i < popup.numberOfItems; i++) {
+        NSMenuItem *menuItem = [popup itemAtIndex:i];
+        XCTAssertEqual(menuItem.target, self.controller,
+                       @"Dropdown menu item '%@' at index %ld must target the toolbar controller",
+                       menuItem.title, (long)i);
+    }
+}
+
+- (void)testDropdownMenuItemsUseDispatchAction
+{
+    NSToolbarItem *layoutItem = [self.controller toolbar:nil
+                                   itemForItemIdentifier:@"layout"
+                               willBeInsertedIntoToolbar:YES];
+    NSPopUpButton *popup = (NSPopUpButton *)layoutItem.view;
+
+    XCTAssertGreaterThan(popup.numberOfItems, 1,
+                         @"Layout popup must have menu items beyond the dummy icon item");
+
+    SEL expectedAction = @selector(dropdownMenuItemClicked:);
+    for (NSInteger i = 1; i < popup.numberOfItems; i++) {
+        NSMenuItem *menuItem = [popup itemAtIndex:i];
+        XCTAssertEqual(menuItem.action, expectedAction,
+                       @"Dropdown menu item '%@' at index %ld must use dropdownMenuItemClicked:",
+                       menuItem.title, (long)i);
+    }
+}
+
+- (void)testDropdownMenuItemsStoreActionInRepresentedObject
+{
+    NSToolbarItem *layoutItem = [self.controller toolbar:nil
+                                   itemForItemIdentifier:@"layout"
+                               willBeInsertedIntoToolbar:YES];
+    NSPopUpButton *popup = (NSPopUpButton *)layoutItem.view;
+
+    XCTAssertGreaterThan(popup.numberOfItems, 1,
+                         @"Layout popup must have menu items beyond the dummy icon item");
+
+    // The layout dropdown has toggleEditorPane: and togglePreviewPane:
+    NSArray *expectedActions = @[@"toggleEditorPane:", @"togglePreviewPane:"];
+    for (NSInteger i = 1; i < popup.numberOfItems; i++) {
+        NSMenuItem *menuItem = [popup itemAtIndex:i];
+        XCTAssertTrue([menuItem.representedObject isKindOfClass:[NSString class]],
+                      @"Dropdown menu item at index %ld should store action name "
+                      @"as representedObject string", (long)i);
+        NSString *storedAction = menuItem.representedObject;
+        XCTAssertTrue([expectedActions containsObject:storedAction],
+                      @"Dropdown menu item at index %ld representedObject should be "
+                      @"one of %@, got '%@'", (long)i, expectedActions, storedAction);
+    }
+}
+
+- (void)testDropdownDispatchInvokesCorrectActionOnDocument
+{
+    MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+    self.controller.document = (MPDocument *)recorder;
+
+    NSMenuItem *fakeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Test"
+                                                         action:nil
+                                                  keyEquivalent:@""];
+    fakeMenuItem.representedObject = @"toggleEditorPane:";
+
+    [self.controller dropdownMenuItemClicked:fakeMenuItem];
+
+    XCTAssertTrue([recorder.invokedSelectors containsObject:@"toggleEditorPane:"],
+                  @"dropdownMenuItemClicked: should dispatch toggleEditorPane: "
+                  @"to the document");
+}
+
+- (void)testDropdownDispatchTogglePreviewPane
+{
+    MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+    self.controller.document = (MPDocument *)recorder;
+
+    NSMenuItem *fakeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Test"
+                                                         action:nil
+                                                  keyEquivalent:@""];
+    fakeMenuItem.representedObject = @"togglePreviewPane:";
+
+    [self.controller dropdownMenuItemClicked:fakeMenuItem];
+
+    XCTAssertTrue([recorder.invokedSelectors containsObject:@"togglePreviewPane:"],
+                  @"dropdownMenuItemClicked: should dispatch togglePreviewPane: "
+                  @"to the document");
+}
+
+- (void)testDropdownDispatchWithNoDocumentDoesNotCrash
+{
+    NSMenuItem *fakeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Test"
+                                                         action:nil
+                                                  keyEquivalent:@""];
+    fakeMenuItem.representedObject = @"toggleEditorPane:";
+
+    XCTAssertNoThrow([self.controller dropdownMenuItemClicked:fakeMenuItem],
+                     @"dropdownMenuItemClicked: must not crash when document is nil");
+}
+
+- (void)testDropdownDispatchWithNilRepresentedObjectDoesNotCrash
+{
+    MPToolbarDispatchRecorder *recorder = [[MPToolbarDispatchRecorder alloc] init];
+    self.controller.document = (MPDocument *)recorder;
+
+    NSMenuItem *fakeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Test"
+                                                         action:nil
+                                                  keyEquivalent:@""];
+    // representedObject is nil by default
+
+    XCTAssertNoThrow([self.controller dropdownMenuItemClicked:fakeMenuItem],
+                     @"dropdownMenuItemClicked: must not crash with nil representedObject");
+    XCTAssertEqual(recorder.invokedSelectors.count, 0,
+                   @"No action should be dispatched for nil representedObject");
+}
+
+#pragma mark - Table Icon (Issue #497)
+
+// The Insert Table button must use its own grid icon so it cannot be mistaken
+// for the Unordered List button.
+- (void)testTableButtonUsesDistinctTableIcon
+{
+    NSToolbarItem *item = [self.controller toolbar:nil
+                             itemForItemIdentifier:@"table"
+                         willBeInsertedIntoToolbar:YES];
+    NSImage *image = ((NSButton *)item.view).image;
+    XCTAssertNotNil(image, @"The Table button must have an image");
+    XCTAssertEqualObjects(image.name, @"ToolbarIconTable",
+                          @"The Table button must use the ToolbarIconTable asset");
+    XCTAssertTrue(image.isTemplate,
+                  @"The Table icon must be a template image so it follows "
+                   "the toolbar's appearance");
+
+    NSImage *unorderedList = [NSImage imageNamed:@"ToolbarIconUnorderedList"];
+    XCTAssertNotNil(unorderedList);
+    XCTAssertNotEqualObjects(image.TIFFRepresentation,
+                             unorderedList.TIFFRepresentation,
+                             @"The Table icon must differ from the Unordered "
+                              "List icon");
+}
 
 @end

@@ -1,5 +1,5 @@
 ---
-description: Semi-automated release workflow from changelog to stapling
+description: Semi-automated release workflow from changelog to stapling and post-release issue triage
 ---
 
 # Release Workflow
@@ -11,9 +11,9 @@ Create a new MacDown release with interactive changelog editing and automated mo
 - **Repository:** https://github.com/schuyler/macdown3000
 - **Main Branch:** main
 
-### GitHub CLI
+### GitHub access
 
-The `gh` CLI is automatically installed via SessionStart hook on Linux. It uses the `GH_TOKEN` environment variable automatically—no manual authentication needed.
+This workflow performs GitHub operations (reading releases and PRs, triggering and watching workflows). Run them through the `gh` CLI when it's available — e.g. locally on macOS, where it's installed via Homebrew — or the GitHub MCP tools when running in Claude Code on the web. The examples below are written in `gh` form; when `gh` isn't on the PATH, use the equivalent GitHub MCP tool. Authentication is handled by the environment — no manual `gh auth login` needed.
 
 ## Usage
 
@@ -88,6 +88,20 @@ if git tag -l "v${VERSION}" | grep -q "v${VERSION}"; then
 fi
 ```
 
+Verify the Sparkle signing key is real (real releases only — skip for prereleases):
+```bash
+if [[ "$IS_PRERELEASE" == "false" ]]; then
+  PLACEHOLDER_KEY="AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+  CURRENT_KEY=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" MacDown/MacDown-Info.plist 2>/dev/null)
+  if [[ "$CURRENT_KEY" == "$PLACEHOLDER_KEY" ]]; then
+    echo "Error: SUPublicEDKey in MacDown/MacDown-Info.plist is still the placeholder value."
+    echo "This is a real (non-prerelease) release — Sparkle auto-updates will never verify with this key."
+    echo "See plans/release-checklist.md -> 'Prerequisite (One-Time): Auto-Update Readiness'."
+    exit 1
+  fi
+fi
+```
+
 
 ### Step 2: Interactive Changelog Building
 
@@ -152,6 +166,11 @@ Append credits to each changelog line item using these formats:
 - Contributor (non-maintainer PR author): `-- thanks @user for the contribution!`
 - Tester: `-- thanks @user for the help testing!`
 
+**Every entry must reference both the linked issue(s) and the PR number.** Use
+the format `(#ISSUE, #PR)` — just the numbers, no "PR" prefix. If there is no
+linked issue, the PR number alone is sufficient: `(#PR)`. If there are multiple
+linked issues, list them all: `(#ISSUE1, #ISSUE2, #PR)`.
+
 **Multiple roles:** If the same user has multiple roles, credit them for each:
 ```
 - Fix foo bar bug (#123, #45) -- thanks @reporter for the report! thanks @contributor for the contribution!
@@ -159,8 +178,9 @@ Append credits to each changelog line item using these formats:
 
 **Examples:**
 ```markdown
-- Fix preview pane sync issue (#261, #258) -- thanks @dadvir for the contribution!
-- Fix lists not rendering after paragraphs (#260, #254) -- thanks @userA for the report! thanks @userB for the contribution! thanks @userC for the help testing!
+- Fix preview pane sync issue (#261, #258, #270) -- thanks @dadvir for the contribution!
+- Fix lists not rendering after paragraphs (#254, #260) -- thanks @userA for the report! thanks @userB for the contribution! thanks @userC for the help testing!
+- Add GitHub Dark Default editor theme (#465)
 ```
 
 #### 2c. Filter and Display Recent Changes
@@ -265,6 +285,22 @@ Insert the new entry at the top (after the `# Changelog` title):
 ```
 
 Use Edit tool to make the change.
+
+**Strip any release-candidate snapshot blocks.** If this release was staged
+through the RC train (see `plans/rc-process.md`), `CHANGELOG.md` may contain one
+or more temporary snapshot sections fenced like:
+
+```markdown
+<!-- rc-temp -->
+## [{VERSION}-rc.N] - YYYY-MM-DD
+...
+<!-- /rc-temp -->
+```
+
+Remove **every** `<!-- rc-temp -->` … `<!-- /rc-temp -->` block (including the
+fences) before committing. These are RC-only scratch entries; the final release
+gets the single `[{VERSION}]` entry above, and the published changelog should
+never show intermediate RCs. If no such blocks exist, this is a no-op.
 
 **Update README.md:**
 
@@ -404,6 +440,9 @@ Summary:
 2. Apple notarizes the DMG (~5-15 minutes)
 3. You trigger stapling workflow when build completes
 4. Stapling workflow verifies notarization and publishes the release
+5. You publish the appcast item by hand, so installed copies are offered the
+   update — `plans/release-checklist.md` → "Step 4: Publish the Appcast".
+   Nothing automated does this.
 
 **Resources:**
 - Build workflow: https://github.com/schuyler/macdown3000/actions/workflows/release.yml
@@ -411,6 +450,30 @@ Summary:
 
 See Step 5 above for stapling instructions.
 
+
+### Step 7: Post-Release Milestone Issue Triage
+
+Once the release is published, review the open issues in that version's milestone (e.g. the `v{VERSION}` milestone) and close any that were fully addressed by this release.
+
+1. **List open issues in the milestone:**
+   ```bash
+   gh issue list --repo schuyler/macdown3000 --milestone "v{VERSION}" --state open --json number,title,body,url
+   ```
+
+2. **Cross-reference each issue against the changelog and its linked PR(s).** Don't rely on title-matching alone — read the PR description (`gh pr view {PR} --repo schuyler/macdown3000 --json title,body,files`) to confirm the underlying reported behavior was actually fixed, not just a related symptom.
+
+3. **Close every issue that was fully addressed by this release, regardless of whether the original submitter has confirmed the fix.** Waiting for reporter confirmation is not a precondition for closing — the changelog and PR content are sufficient evidence.
+
+4. **Comment on each closed issue** identifying the release and the fixing PR(s):
+   ```bash
+   gh issue close {NUM} --repo schuyler/macdown3000 --comment "Addressed in v{VERSION} via #{PR} (\"{brief description}\")."
+   ```
+
+5. **For ambiguous cases** — a PR whose description doesn't clearly reproduce the original complaint, an opt-in fix that doesn't change reported default behavior, or a suspected duplicate — flag it and confirm with Schuyler before closing rather than guessing.
+
+6. **Issues not addressed by this release** (deferred, or moved to a later milestone) need no action — leave them as-is.
+
+This is a manual review step, not run automatically as part of the tag/build/staple pipeline above.
 
 
 ## Important Reminders
@@ -423,3 +486,5 @@ See Step 5 above for stapling instructions.
    - Pushing the tag
 5. **No Co-authored-by trailers** - Never add "Co-authored-by:" to commits
 6. **Clear error messages** - When things fail, show the actual error and let the user decide next steps
+7. **Auto-update readiness** - Before the first real (non-prerelease) release meant to offer auto-updates, three blockers must be cleared: (a) `SUPublicEDKey` in `MacDown/MacDown-Info.plist` isn't still the placeholder value — Step 1 checks this mechanically and fails the release if it is; (b) the matching private key is backed up outside the maintainer's login Keychain — once a build ships carrying the public key, losing the private half strands every install permanently, and no check enforces this; (c) an item for the release is published to the appcast `SUFeedURL` names — that one is a per-release step, not a one-time one, run by hand with `Tools/update_appcast.py` after the release is published (`plans/release-checklist.md` → "Step 4: Publish the Appcast", issue #554). See `plans/release-checklist.md` → "Prerequisite (One-Time): Auto-Update Readiness". Sparkle's nested components are re-signed for notarization by the release workflow (`Tools/sign_sparkle.sh`, issue #553); no per-release action is needed.
+8. **Post-release issue triage doesn't wait on reporter confirmation** - Close milestone issues that the changelog/PRs show were fixed, even if the original submitter never replied to a test request.

@@ -124,12 +124,22 @@
     NSString *html = [self.renderer renderMarkdown:markdown];
 
     XCTAssertNotNil(html, @"Should return non-nil HTML");
-    XCTAssertTrue([html containsString:@"<h1>"],
-                  @"Should render heading as <h1>");
+    XCTAssertTrue([html containsString:@"<h1 "],
+                  @"Should render heading as an <h1> element");
     XCTAssertTrue([html containsString:@"Hello World"],
                   @"Should include heading text");
     XCTAssertTrue([html containsString:@"<p>"],
                   @"Should render paragraph as <p>");
+}
+
+- (void)testRenderDoesNotTreatIssueNumberAsHeading
+{
+    NSString *html = [self.renderer renderMarkdown:@"#198 fixed\n"];
+
+    XCTAssertTrue([html containsString:@"<p>#198 fixed</p>"],
+                  @"A hash followed by text should stay a paragraph");
+    XCTAssertFalse([html containsString:@"<h1"],
+                   @"A hash followed by text should not become a heading");
 }
 
 - (void)testRenderReturnsCompleteHTMLDocument
@@ -640,8 +650,8 @@
 
     XCTAssertNil(error, @"Should render CRLF file without error");
     XCTAssertNotNil(html, @"Should produce HTML from CRLF file");
-    XCTAssertTrue([html containsString:@"<h1>"],
-                  @"CRLF heading should render as <h1>");
+    XCTAssertTrue([html containsString:@"<h1 "],
+                  @"CRLF heading should render as an <h1> element");
     XCTAssertTrue([html containsString:@"Heading"],
                   @"Heading text should appear in output");
     XCTAssertTrue([html containsString:@"<p>"],
@@ -668,6 +678,179 @@
 
     XCTAssertNil(html, @"Should return nil for nil URL");
     XCTAssertNotNil(error, @"Should populate error for nil URL");
+}
+
+
+#pragma mark - Heading Anchor ID Tests
+
+// Quick Look mirrors the preview slugify(), so heading ids must match exactly.
+// See MPMarkdownRenderingTests for the full slug contract.
+
+- (void)testQuickLookHeadingAnchorIdSkipsAmpEntity
+{
+    // "Q&A" renders as "Q&amp;A"; the slug must be "qa", not "qampa".
+    NSString *html = [self.renderer renderMarkdown:@"## Q&A"];
+    XCTAssertTrue([html containsString:@"id=\"qa\""],
+                  @"Quick Look heading id must skip the &amp; entity. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdSkipsMultipleEntities
+{
+    // "Tips & Tricks" renders as "Tips &amp; Tricks"; the entity is skipped
+    // like GitHub drops the raw "&", but (matching GitHub's no-collapse
+    // behavior) the two spaces surrounding it each become their own hyphen:
+    // slug must be "tips--tricks".
+    NSString *html = [self.renderer renderMarkdown:@"## Tips & Tricks"];
+    XCTAssertTrue([html containsString:@"id=\"tips--tricks\""],
+                  @"Quick Look heading id must skip every HTML entity. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdStripsPunctuation
+{
+    // Parity with the preview: punctuation drops, spaces become hyphens.
+    NSString *html = [self.renderer renderMarkdown:@"# Hello, World!"];
+    XCTAssertTrue([html containsString:@"id=\"hello-world\""],
+                  @"Quick Look heading id should drop ASCII punctuation. Got: %@", html);
+}
+
+// GitHub-slugger parity (github-slugger semantics). Mirrors the acceptance
+// coverage in MPMarkdownRenderingTests. Context: #471.
+
+- (void)testQuickLookHeadingAnchorIdDropsEmDash
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Pregunta 5 — Cobro de AWS Lambda"];
+    XCTAssertTrue([html containsString:@"id=\"pregunta-5--cobro-de-aws-lambda\""],
+                  @"Quick Look em dash must be dropped, not passed through raw. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdLowercasesLatin1Uppercase
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Índice"];
+    XCTAssertTrue([html containsString:@"id=\"índice\""],
+                  @"Quick Look Latin-1 uppercase letters must be lowercased. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdDropsInvertedQuestionMark
+{
+    NSString *html = [self.renderer renderMarkdown:@"## ¿Qué es AWS?"];
+    XCTAssertTrue([html containsString:@"id=\"qué-es-aws\""],
+                  @"Quick Look inverted question mark and trailing '?' must be dropped. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdDropsEnDashBetweenWords
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Conexión on-premises–AWS"];
+    XCTAssertTrue([html containsString:@"id=\"conexión-on-premisesaws\""],
+                  @"Quick Look en dash between words must be dropped with no hyphen left behind. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdDoesNotCollapseHyphenRuns
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Foo --- Bar"];
+    XCTAssertTrue([html containsString:@"id=\"foo-----bar\""],
+                  @"Quick Look consecutive spaces/hyphens must not collapse. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdKeepsUnchangedForOrdinaryUnicode
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Introducción"];
+    XCTAssertTrue([html containsString:@"id=\"introducción\""],
+                  @"Quick Look ordinary accented letters must pass through unchanged. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdFallsBackToSectionForPunctuationOnlyHeading
+{
+    NSString *html = [self.renderer renderMarkdown:@"## ¡¿?!"];
+    XCTAssertTrue([html containsString:@"id=\"section\""],
+                  @"Quick Look punctuation-only heading must fall back to the 'section' id. Got: %@", html);
+}
+
+// Sanity check against a real-world heading (verbatim) mirroring the preview's
+// coverage, so the two hand-synced slug copies cannot drift. Related to #503.
+
+- (void)testQuickLookHeadingAnchorIdMatchesGitHubForRealWorldHeading
+{
+    NSString *html = [self.renderer renderMarkdown:@"### Pregunta 16 — Conexión privada y consistente on-premises–AWS"];
+    XCTAssertTrue([html containsString:@"id=\"pregunta-16--conexión-privada-y-consistente-on-premisesaws\""],
+                  @"Quick Look heading id must match GitHub's slug for real-world content. Got: %@", html);
+}
+
+// UTF-8 decoder coverage mirroring MPMarkdownRenderingTests. Ground truth
+// captured from github-slugger. Related to #503, #471.
+
+- (void)testQuickLookHeadingAnchorIdPassesThroughThreeByteCJK
+{
+    NSString *html = [self.renderer renderMarkdown:@"## 日本語"];
+    XCTAssertTrue([html containsString:@"id=\"日本語\""],
+                  @"Quick Look three-byte CJK codepoints must pass through unchanged. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdDropsMultiplicationSignAtBoundary
+{
+    NSString *html = [self.renderer renderMarkdown:@"## 3×4 Grid"];
+    XCTAssertTrue([html containsString:@"id=\"34-grid\""],
+                  @"Quick Look U+00D7 multiplication sign must be dropped. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdLowercasesLatin1BoundaryLetters
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Þorn Ðeth"];
+    XCTAssertTrue([html containsString:@"id=\"þorn-ðeth\""],
+                  @"Quick Look Þ and Ð must lowercase to þ and ð. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdDropsConsecutivePunctuationCodepoints
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Foo—–…Bar"];
+    XCTAssertTrue([html containsString:@"id=\"foobar\""],
+                  @"Quick Look consecutive dropped punctuation must leave no hyphens. Got: %@", html);
+}
+
+// Documented scope boundary, not github-slugger parity: github-slugger drops
+// emoji ("😀 Hi" -> "-hi"); our algorithm passes the 4-byte codepoint through.
+- (void)testQuickLookHeadingAnchorIdPassesThroughFourByteEmoji
+{
+    NSString *html = [self.renderer renderMarkdown:@"## 😀 Hi"];
+    XCTAssertTrue([html containsString:@"id=\"😀-hi\""],
+                  @"Quick Look four-byte emoji must be decoded and passed through raw. Got: %@", html);
+}
+
+// Verified against github-slugger ("— Título" -> "-título"): the leading hyphen
+// is intentional GitHub parity. Related to #503.
+- (void)testQuickLookHeadingAnchorIdKeepsLeadingHyphenFromDroppedPunctuation
+{
+    NSString *html = [self.renderer renderMarkdown:@"## — Título"];
+    XCTAssertTrue([html containsString:@"id=\"-título\""],
+                  @"Quick Look leading dropped em dash + space must yield a leading hyphen. Got: %@", html);
+}
+
+// Documented scope boundary: github-slugger lowercases every script; our
+// algorithm only lowercases Latin-1, so Cyrillic and Greek keep their case.
+- (void)testQuickLookHeadingAnchorIdDoesNotLowercaseCyrillic
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Привет Мир"];
+    XCTAssertTrue([html containsString:@"id=\"Привет-Мир\""],
+                  @"Quick Look Cyrillic is passed through without lowercasing. Got: %@", html);
+}
+
+- (void)testQuickLookHeadingAnchorIdDoesNotLowercaseGreek
+{
+    NSString *html = [self.renderer renderMarkdown:@"## Καλημέρα Κόσμε"];
+    XCTAssertTrue([html containsString:@"id=\"Καλημέρα-Κόσμε\""],
+                  @"Quick Look Greek is passed through without lowercasing. Got: %@", html);
+}
+
+// A bare setext underline ('-' or '=') makes Hoedown emit a heading with empty
+// content. The Quick Look renderer mirrors the preview's slug logic, so it has
+// the same zero-unit buffer hazard and must also survive empty headings without
+// aborting the Quick Look render process. Related to #479.
+
+- (void)testQuickLookEmptyHeadingDoesNotCrash
+{
+    NSString *html = [self.renderer renderMarkdown:@"-"];
+    XCTAssertTrue([html containsString:@"id=\"section\""],
+                  @"Quick Look must render an empty heading with the fallback id "
+                  @"without crashing. Got: %@", html);
 }
 
 @end

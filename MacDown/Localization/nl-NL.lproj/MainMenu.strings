@@ -126,7 +126,7 @@
 "fKI-yk-0lv.title" = "Toon werkbalk";
 
 /* Class = "NSMenuItem"; title = "Shift Right"; ObjectID = "g9Y-GM-gdh"; */
-"g9Y-GM-gdh.title" = "Rechter shifttoets";
+"g9Y-GM-gdh.title" = "Inspringing vergroten";
 
 /* Class = "NSMenuItem"; title = "Link"; ObjectID = "GIg-Wo-P8m"; */
 "GIg-Wo-P8m.title" = "Link";
@@ -174,7 +174,7 @@
 "jxT-CU-nIS.title" = "Opmaak";
 
 /* Class = "NSMenuItem"; title = "Shift Left"; ObjectID = "Jzs-tR-jkL"; */
-"Jzs-tR-jkL.title" = "Linker shifttoets";
+"Jzs-tR-jkL.title" = "Inspringing verkleinen";
 
 /* Class = "NSMenuItem"; title = "Contributing to MacDown"; ObjectID = "K3J-v5-s91"; */
 "K3J-v5-s91.title" = "Draag bij aan MacDown 3000";
@@ -348,3 +348,27 @@
 /* Class = "NSMenuItem"; title = "New Paragraph"; ObjectID = "zHE-JL-8eu"; */
 "zHE-JL-8eu.title" = "Nieuwe paragraaf";
 
+
+/* Class = "NSMenuItem"; title = "Open Folder…"; ObjectID = "F0l-dr-Op1"; */
+"F0l-dr-Op1.title" = "Open map…";
+
+/* Class = "NSMenuItem"; title = "Auto Save"; ObjectID = "aSv-FL-tgl"; */
+"aSv-FL-tgl.title" = "Bewaar automatisch";
+
+/* Class = "NSMenuItem"; title = "Show Sidebar"; ObjectID = "Sd1-br-Tg1"; */
+"Sd1-br-Tg1.title" = "Toon zijbalk";
+
+/* Class = "NSMenuItem"; title = "Show Invisible Characters"; ObjectID = "TQb-x5-V3x"; */
+"TQb-x5-V3x.title" = "Toon onzichtbare tekens";
+
+/* Class = "NSMenuItem"; title = "Zoom In"; ObjectID = "zIn-01-ABC"; */
+"zIn-01-ABC.title" = "Zoom in";
+
+/* Class = "NSMenuItem"; title = "Zoom Out"; ObjectID = "zOt-01-GHI"; */
+"zOt-01-GHI.title" = "Zoom uit";
+
+/* Class = "NSMenuItem"; title = "Actual Size"; ObjectID = "zRs-01-PQR"; */
+"zRs-01-PQR.title" = "Werkelijke grootte";
+
+/* Class = "NSMenuItem"; title = "MacDown 3000 on GitHub"; ObjectID = "pLw-9G-hNv"; */
+"pLw-9G-hNv.title" = "MacDown 3000 op GitHub";

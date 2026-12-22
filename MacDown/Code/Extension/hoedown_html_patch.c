@@ -17,20 +17,14 @@
     (opt->flags & HOEDOWN_HTML_BLOCKCODE_INFORMATION)
 #define USE_TASK_LIST(opt) (opt->flags & HOEDOWN_HTML_USE_TASK_LIST)
 
-// Global checkbox index counter for interactive checkbox support.
-// NOTE: This counter is NOT thread-safe. Markdown rendering must be serialized
-// on a single thread (which MacDown does via the main thread).
-// Related to GitHub issue #269.
-static int g_checkbox_index = 0;
-
-void hoedown_patch_reset_checkbox_index(void)
+// hoedown_buffer_new() stores its argument as the buffer's growth "unit", and
+// hoedown_buffer_grow() asserts that unit is non-zero. Passing a size hint of 0
+// (e.g. when a heading or code-fence info string is empty) therefore produces a
+// buffer that aborts the process the first time anything is written to it. Clamp
+// the hint so a derived buffer is always growable. Related to GitHub issue #479.
+static hoedown_buffer *new_growable_buffer(size_t size_hint)
 {
-    g_checkbox_index = 0;
-}
-
-int hoedown_patch_get_checkbox_index(void)
-{
-    return g_checkbox_index;
+    return hoedown_buffer_new(size_hint ? size_hint : 16);
 }
 
 // rndr_blockcode from HEAD. The "language-" prefix in class in needed to make
@@ -48,8 +42,8 @@ void hoedown_patch_render_blockcode(
     hoedown_buffer *back = NULL;
     if (lang && USE_BLOCKCODE_INFORMATION(state))
     {
-        front = hoedown_buffer_new(lang->size);
-        back = hoedown_buffer_new(lang->size);
+        front = new_growable_buffer(lang->size);
+        back = new_growable_buffer(lang->size);
 
         hoedown_buffer *current = front;
         for (size_t i = 0; i < lang->size; i++)
@@ -107,6 +101,13 @@ void hoedown_patch_render_blockcode(
 // Supports task list syntax if HOEDOWN_HTML_USE_TASK_LIST is on.
 // Implementation based on hoextdown, with interactive checkbox support.
 // Related to GitHub issue #269.
+//
+// Marker states: "[ ]" unchecked, "[x]"/"[X]" checked, "[-]" indeterminate
+// (the partially-done state used by GitHub and GitLab task lists; see
+// https://github.com/orgs/community/discussions/19199). The indeterminate
+// state is a DOM property rather than an attribute, so the input is tagged
+// with data-checkbox-state="indeterminate" for tasklist.js to apply, and no
+// `checked` attribute is emitted.
 void hoedown_patch_render_listitem(
     hoedown_buffer *ob, const hoedown_buffer *text, hoedown_list_flags flags,
     const hoedown_renderer_data *data)
@@ -114,31 +115,47 @@ void hoedown_patch_render_listitem(
 	if (text)
     {
         hoedown_html_renderer_state *state = data->opaque;
+        hoedown_html_renderer_state_extra *extra = state->opaque;
         size_t offset = 0;
         if (flags & HOEDOWN_LI_BLOCK)
             offset = 3;
 
-        // Do task list checkbox ([x] or [ ]).
-        if (USE_TASK_LIST(state) && text->size >= 3)
+        // Do task list checkbox ([x], [X], [-], or [ ]). The marker is three
+        // bytes at `offset`, so the bound has to cover the offset too: a
+        // block-level item with fewer than three bytes of content would
+        // otherwise be read past its end.
+        if (USE_TASK_LIST(state) && text->size >= offset + 3)
         {
+            const char *stateAttributes = NULL;
+            uint8_t stateCharacter = ' ';
             if (strncmp((char *)(text->data + offset), "[ ]", 3) == 0)
+                stateAttributes = "";
+            else if (strncmp((char *)(text->data + offset), "[x]", 3) == 0 ||
+                     strncmp((char *)(text->data + offset), "[X]", 3) == 0)
             {
-                HOEDOWN_BUFPUTSL(ob, "<li class=\"task-list-item\">");
-                hoedown_buffer_put(ob, text->data, offset);
-                // Include data-checkbox-index for interactive checkbox support
-                hoedown_buffer_printf(ob,
-                    "<input type=\"checkbox\" data-checkbox-index=\"%d\">",
-                    g_checkbox_index++);
-				offset += 3;
+                stateAttributes = " checked";
+                stateCharacter = 'x';
             }
-            else if (strncmp((char *)(text->data + offset), "[x]", 3) == 0)
+            else if (strncmp((char *)(text->data + offset), "[-]", 3) == 0)
             {
+                stateAttributes = " data-checkbox-state=\"indeterminate\"";
+                stateCharacter = '-';
+            }
+
+            if (stateAttributes)
+            {
+                if (extra->checkbox_states)
+                {
+                    hoedown_buffer_putc(extra->checkbox_states,
+                                        stateCharacter);
+                    stateAttributes = "";
+                }
                 HOEDOWN_BUFPUTSL(ob, "<li class=\"task-list-item\">");
                 hoedown_buffer_put(ob, text->data, offset);
                 // Include data-checkbox-index for interactive checkbox support
                 hoedown_buffer_printf(ob,
-                    "<input type=\"checkbox\" checked data-checkbox-index=\"%d\">",
-                    g_checkbox_index++);
+                    "<input type=\"checkbox\"%s data-checkbox-index=\"%d\">",
+                    stateAttributes, extra->checkbox_index++);
 				offset += 3;
             }
             else
@@ -159,6 +176,353 @@ void hoedown_patch_render_listitem(
 		hoedown_buffer_put(ob, text->data + offset, size - offset);
 	}
 	HOEDOWN_BUFPUTSL(ob, "</li>\n");
+}
+
+// Decode the UTF-8 codepoint starting at data[i] (i < size). Returns the
+// number of bytes consumed (1-4) and stores the codepoint in *codepoint.
+// Returns 0 when the lead byte is not a valid UTF-8 start byte, when the
+// sequence is truncated (fewer bytes remain than the lead byte promises), or
+// when a continuation byte is malformed; the caller then passes the raw byte
+// through unchanged. This is a lenient decoder: it recovers the codepoint but
+// does NOT reject overlong encodings or surrogate-range (U+D800-U+DFFF)
+// values, so it does not fully validate the sequence.
+static size_t decode_utf8_codepoint(const uint8_t *data, size_t size, size_t i,
+                                     uint32_t *codepoint)
+{
+    uint8_t c = data[i];
+    size_t len;
+    uint32_t cp;
+
+    if ((c & 0x80) == 0x00)      { cp = c;        len = 1; }
+    else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+    else return 0;
+
+    if (i + len > size)
+        return 0;
+
+    for (size_t k = 1; k < len; k++)
+    {
+        uint8_t cc = data[i + k];
+        if ((cc & 0xC0) != 0x80)
+            return 0;
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+
+    *codepoint = cp;
+    return len;
+}
+
+// Encode a codepoint <= 0x7FF (used only for lowercased Latin-1 letters) as
+// two UTF-8 bytes.
+static void encode_utf8_2byte(uint32_t cp, uint8_t out[2])
+{
+    out[0] = (uint8_t)(0xC0 | (cp >> 6));
+    out[1] = (uint8_t)(0x80 | (cp & 0x3F));
+}
+
+// Build a stable text-derived slug from a heading's HTML content, matching
+// GitHub's heading-anchor slug algorithm (github-slugger semantics) so
+// [text](#slug) links copied from GitHub-rendered Markdown keep working.
+// Strips HTML tags and skips HTML entities (&amp; / &lt; / &#39; ...), then
+// trims leading/trailing whitespace from the heading text. ASCII letters are
+// lowercased; digits, '_' and literal '-' are kept as-is; each remaining
+// ASCII space/tab maps to exactly one hyphen (runs are NOT collapsed, e.g.
+// "Foo --- Bar" -> "foo-----bar"); other ASCII punctuation is dropped.
+// Non-ASCII text is decoded as UTF-8: Latin-1 uppercase letters
+// (U+00C0-U+00DE, excluding the multiplication sign U+00D7) are lowercased
+// and re-encoded; the Latin-1 punctuation/symbol block (U+00A1-U+00BF), the
+// multiplication/division signs (U+00D7, U+00F7), and the General
+// Punctuation block (U+2000-U+206F, which covers em/en dashes, curly quotes,
+// ellipsis, ...) are dropped entirely; every other codepoint passes through
+// unchanged as raw UTF-8 bytes (e.g. "Introducción" -> "introducción").
+// Malformed UTF-8 bytes are passed through unchanged rather than dropped.
+// Anchors keep their raw UTF-8 bytes (no percent-encoding), matching the id
+// convention GitHub emits so fragment links copied from GitHub-rendered
+// Markdown keep working.
+static void slugify(hoedown_buffer *out, const hoedown_buffer *content)
+{
+    if (!content || !content->size)
+        return;
+
+    size_t start = 0, end = content->size;
+    while (start < end && (content->data[start] == ' ' ||
+                            content->data[start] == '\t' ||
+                            content->data[start] == '\n' ||
+                            content->data[start] == '\r'))
+        start++;
+    while (end > start && (content->data[end - 1] == ' ' ||
+                            content->data[end - 1] == '\t' ||
+                            content->data[end - 1] == '\n' ||
+                            content->data[end - 1] == '\r'))
+        end--;
+
+    int in_tag = 0;
+
+    for (size_t i = start; i < end; i++)
+    {
+        uint8_t c = content->data[i];
+
+        if (in_tag)
+        {
+            if (c == '>') in_tag = 0;
+            continue;
+        }
+        if (c == '<')
+        {
+            in_tag = 1;
+            continue;
+        }
+        if (c == '&')
+        {            // skip an HTML entity like &amp; / &lt; / &#39;
+            while (i + 1 < end && content->data[i + 1] != ';')
+                i++;
+            i++;                    // consume the ';'
+            continue;
+        }
+
+        if (c >= 0x80)
+        {
+            uint32_t cp;
+            size_t len = decode_utf8_codepoint(content->data, end, i, &cp);
+
+            if (len == 0)
+            {
+                // Malformed / truncated sequence: pass the raw byte through.
+                hoedown_buffer_putc(out, c);
+                continue;
+            }
+
+            if ((cp >= 0x00A1 && cp <= 0x00BF) || cp == 0x00D7 ||
+                cp == 0x00F7 || (cp >= 0x2000 && cp <= 0x206F))
+            {
+                // Dropped punctuation/symbol codepoint: emit nothing.
+            }
+            else if (cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7)
+            {
+                uint8_t enc[2];
+                encode_utf8_2byte(cp + 0x20, enc);
+                hoedown_buffer_put(out, enc, 2);
+            }
+            else
+            {
+                hoedown_buffer_put(out, content->data + i, len);
+            }
+
+            i += len - 1;
+            continue;
+        }
+
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-')
+        {
+            hoedown_buffer_putc(out, c);
+        }
+        else if (c == ' ' || c == '\t')
+        {
+            hoedown_buffer_putc(out, '-');
+        }
+    }
+}
+
+// rndr_header replacement that always emits a text-derived id, independent
+// of the TOC nesting level. Enables [link](#section-name) navigation.
+void hoedown_patch_render_header(
+    hoedown_buffer *ob, const hoedown_buffer *content, int level,
+    const hoedown_renderer_data *data)
+{
+    (void)data;
+    if (ob->size) hoedown_buffer_putc(ob, '\n');
+
+    hoedown_buffer *slug = new_growable_buffer(content ? content->size : 16);
+    slugify(slug, content);
+    if (slug->size == 0)
+        HOEDOWN_BUFPUTSL(slug, "section");
+
+    hoedown_buffer_printf(ob, "<h%d id=\"", level);
+    hoedown_buffer_put(ob, slug->data, slug->size);
+    HOEDOWN_BUFPUTSL(ob, "\">");
+    if (content) hoedown_buffer_put(ob, content->data, content->size);
+    hoedown_buffer_printf(ob, "</h%d>\n", level);
+
+    hoedown_buffer_free(slug);
+}
+
+// hrule replacement that emits nothing, used when the user has opted to hide
+// horizontal rules (e.g. redundant `---` section separators when headings
+// already provide visual separation via theme CSS).
+void hoedown_patch_render_hrule_hidden(
+    hoedown_buffer *ob, const hoedown_renderer_data *data)
+{
+    (void)ob;
+    (void)data;
+}
+
+// Returns 1 if the tag starting at content->data[i] (the '<') is a replaced
+// element that always renders visible content of its own (e.g. <img>),
+// independent of any text nodes around it.
+static int is_replaced_element_tag(const hoedown_buffer *content, size_t i)
+{
+    static const char *replaced_tags[] = {
+        "img", "svg", "video", "audio", "iframe", "embed", "object", "canvas"
+    };
+
+    size_t j = i + 1;
+    if (j < content->size && content->data[j] == '/')
+        return 0; // closing tags never introduce new content
+
+    size_t start = j;
+    while (j < content->size && content->data[j] != '>' &&
+           content->data[j] != ' ' && content->data[j] != '\t' &&
+           content->data[j] != '\n' && content->data[j] != '\r' &&
+           content->data[j] != '/')
+        j++;
+
+    size_t len = j - start;
+    if (!len)
+        return 0;
+
+    for (size_t t = 0; t < sizeof(replaced_tags) / sizeof(replaced_tags[0]); t++)
+    {
+        size_t tag_len = strlen(replaced_tags[t]);
+        if (tag_len != len)
+            continue;
+
+        int match = 1;
+        for (size_t k = 0; k < len; k++)
+        {
+            uint8_t c = content->data[start + k];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (uint8_t)replaced_tags[t][k]) { match = 0; break; }
+        }
+        if (match)
+            return 1;
+    }
+    return 0;
+}
+
+// Returns 1 if the entity spelled out between content->data[amp] ('&') and
+// the following ';' is whitespace-only (e.g. &nbsp;) rather than a visible
+// glyph (e.g. &copy;).
+static int is_whitespace_entity(const hoedown_buffer *content, size_t amp,
+                                 size_t semi)
+{
+    size_t start = amp + 1;
+    size_t len = semi - start;
+    if (!len)
+        return 0;
+
+    if (content->data[start] == '#')
+    {
+        // Numeric reference: &#160; / &#xA0; (NBSP), &#8194; (ENSP), etc.
+        // Anything else counts as visible content. Parsed manually (not via
+        // strtol) since `content` is not NUL-terminated.
+        size_t k = start + 1;
+        int is_hex = (k < semi && (content->data[k] == 'x' ||
+                                    content->data[k] == 'X'));
+        if (is_hex) k++;
+        if (k >= semi)
+            return 0;
+
+        uint32_t value = 0;
+        for (; k < semi; k++)
+        {
+            uint8_t c = content->data[k];
+            int digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (is_hex && c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (is_hex && c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return 0;
+            value = value * (is_hex ? 16 : 10) + (uint32_t)digit;
+        }
+        return value == 0x00A0 || value == 0x2002 || value == 0x2003 ||
+               value == 0x2009;
+    }
+
+    static const char *whitespace_entities[] = { "nbsp", "ensp", "emsp", "thinsp" };
+    for (size_t t = 0; t < sizeof(whitespace_entities) / sizeof(whitespace_entities[0]); t++)
+    {
+        size_t name_len = strlen(whitespace_entities[t]);
+        if (name_len != len)
+            continue;
+
+        int match = 1;
+        for (size_t k = 0; k < len; k++)
+        {
+            uint8_t c = content->data[start + k];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (uint8_t)whitespace_entities[t][k]) { match = 0; break; }
+        }
+        if (match)
+            return 1;
+    }
+    return 0;
+}
+
+// Returns 1 if the rendered row content contains no visible text once HTML
+// tags and entities are stripped out (i.e. every cell in the row is empty).
+// Tags that always render their own content (e.g. <img>) and entities that
+// decode to a visible glyph (e.g. &copy;) count as non-blank.
+static int is_row_content_blank(const hoedown_buffer *content)
+{
+    if (!content || !content->size)
+        return 1;
+
+    int in_tag = 0;
+    for (size_t i = 0; i < content->size; i++)
+    {
+        uint8_t c = content->data[i];
+
+        if (in_tag)
+        {
+            if (c == '>') in_tag = 0;
+            continue;
+        }
+        if (c == '<')
+        {
+            if (is_replaced_element_tag(content, i))
+                return 0;
+            in_tag = 1;
+            continue;
+        }
+        if (c == '&')
+        {
+            size_t semi = i + 1;
+            while (semi < content->size && content->data[semi] != ';')
+                semi++;
+            if (semi < content->size)
+            {
+                if (!is_whitespace_entity(content, i, semi))
+                    return 0;
+                i = semi;
+            }
+            continue;
+        }
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+            return 0;
+    }
+    return 1;
+}
+
+// rndr_table_header replacement that omits the <thead> element entirely when
+// every header cell is empty, so a header row like `| | |` doesn't render as
+// a blank header line. Related to a MacDown 3000 table-rendering fix.
+void hoedown_patch_render_table_header(
+    hoedown_buffer *ob, const hoedown_buffer *content,
+    const hoedown_renderer_data *data)
+{
+    (void)data;
+    if (is_row_content_blank(content))
+        return;
+
+    if (ob->size) hoedown_buffer_putc(ob, '\n');
+    HOEDOWN_BUFPUTSL(ob, "<thead>\n");
+    hoedown_buffer_put(ob, content->data, content->size);
+    HOEDOWN_BUFPUTSL(ob, "</thead>\n");
 }
 
 // Adds a "toc" class to the outmost UL element to support TOC styling.
@@ -195,7 +559,15 @@ void hoedown_patch_render_toc_header(
             HOEDOWN_BUFPUTSL(ob,"</li>\n<li>\n");
         }
 
-        hoedown_buffer_printf(ob, "<a href=\"#toc_%d\">", state->toc_data.header_count++);
+        hoedown_buffer *slug = new_growable_buffer(content ? content->size : 16);
+        slugify(slug, content);
+        if (slug->size == 0)
+            HOEDOWN_BUFPUTSL(slug, "section");
+        HOEDOWN_BUFPUTSL(ob, "<a href=\"#");
+        hoedown_buffer_put(ob, slug->data, slug->size);
+        HOEDOWN_BUFPUTSL(ob, "\">");
+        hoedown_buffer_free(slug);
+        state->toc_data.header_count++;
         if (content) hoedown_buffer_put(ob, content->data, content->size);
         HOEDOWN_BUFPUTSL(ob, "</a>\n");
     }

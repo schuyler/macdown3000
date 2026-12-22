@@ -226,4 +226,135 @@
     XCTAssertTrue([result containsString:@"images/photo.png?t=2000"]);
 }
 
+#pragma mark - MPApplyCacheBusting on stylesheet <link> (Issue #318)
+
+- (void)testCacheBustStampsRelativeStylesheetLink
+{
+    // The legacy WebView serves CSS from its cache keyed by file URL; a version
+    // stamp on the <link> href is what forces a fresh load after an edit.
+    NSString *html = @"<link rel=\"stylesheet\" href=\"style.css\">";
+    NSDictionary *timestamps = @{@"/Users/test/docs/style.css": @(1000.0)};
+    NSString *result = MPApplyCacheBusting(html, timestamps, self.baseURL);
+    XCTAssertTrue([result containsString:@"style.css?t=1000"],
+                  @"Stylesheet <link> href should receive a cache-busting stamp");
+}
+
+- (void)testCacheBustStampsAbsoluteFileURLStylesheetLink
+{
+    // The preview emits style/theme links as absolute file:// URLs.
+    NSString *html =
+        @"<link rel=\"stylesheet\" href=\"file:///Users/test/docs/GitHub2.css\">";
+    NSDictionary *timestamps =
+        @{@"/Users/test/docs/GitHub2.css": @(1750000000.0)};
+    NSString *result = MPApplyCacheBusting(html, timestamps, self.baseURL);
+    XCTAssertTrue([result containsString:@"GitHub2.css?t=1750000000"],
+                  @"Absolute file:// stylesheet link should be cache-busted");
+}
+
+- (void)testCacheBustReplacesExistingStylesheetTimestamp
+{
+    NSString *html = @"<link rel=\"stylesheet\" href=\"theme.css?t=500\">";
+    NSDictionary *timestamps = @{@"/Users/test/docs/theme.css": @(1000.0)};
+    NSString *result = MPApplyCacheBusting(html, timestamps, self.baseURL);
+    XCTAssertTrue([result containsString:@"theme.css?t=1000"]);
+    XCTAssertFalse([result containsString:@"t=500"],
+                   @"Stale stylesheet timestamp should be replaced, not appended");
+}
+
+- (void)testCacheBustOnlyStampsTrackedStylesheet
+{
+    // Only the edited style is tracked; bundled CSS (no timestamp) is left alone.
+    NSString *html = @"<link rel=\"stylesheet\" href=\"GitHub2.css\">"
+                     @"<link rel=\"stylesheet\" href=\"print.css\">";
+    NSDictionary *timestamps = @{@"/Users/test/docs/GitHub2.css": @(1000.0)};
+    NSString *result = MPApplyCacheBusting(html, timestamps, self.baseURL);
+    XCTAssertTrue([result containsString:@"GitHub2.css?t=1000"]);
+    XCTAssertTrue([result containsString:@"href=\"print.css\""],
+                  @"Untracked stylesheets must remain unchanged");
+}
+
+- (void)testEncodedResourcesResolveWithoutDoubleEncodingOrFragment {
+    NSSet *paths = MPLocalFilePathsInHTML(@"<img src = 'my%20photo.png#frame'>", self.baseURL);
+    XCTAssertEqualObjects(paths, [NSSet setWithObject:@"/Users/test/docs/my photo.png"]);
+}
+
+- (void)testOnlyLocalSchemesAndRealResourceAttributesAreWatched {
+    NSString *html = @"<img src='HTTPS://host/image.png'><img src='//host/image.png'><img data-src='lazy.png'>";
+    XCTAssertEqual(MPLocalFilePathsInHTML(html, self.baseURL).count, 0u);
+}
+
+- (void)testCacheBustingPreservesOtherQueryItemsAndSVGFragment {
+    NSString *html = @"<img src='icons.svg?variant=dark&amp;t=old#logo'>";
+    NSString *result = MPApplyCacheBusting(html, @{@"/Users/test/docs/icons.svg": @1234}, self.baseURL);
+    XCTAssertTrue([result containsString:@"variant=dark&amp;t=1234#logo"]);
+}
+
+- (void)testCacheBustingPreservesEncodedQuotesAndAttributeBoundaries {
+    for (NSString *quote in @[@"'", @"\""]) {
+        for (NSString *tag in @[@"img", @"link"]) {
+            NSString *attribute = [tag isEqualToString:@"img"] ? @"src" : @"href";
+            NSString *html = [NSString stringWithFormat:
+                @"<%@ %@=%@image.png?name=a&#39;b&amp;keep=c&amp;t=old#logo%@ alt='preserved'/>",
+                tag, attribute, quote, quote];
+            NSString *result = MPApplyCacheBusting(html,
+                @{@"/Users/test/docs/image.png": @1234}, self.baseURL);
+            NSError *error = nil;
+            NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:result
+                options:NSXMLNodeLoadExternalEntitiesNever error:&error];
+            XCTAssertNotNil(document, @"%@", error);
+            NSXMLElement *element = document.rootElement;
+            XCTAssertEqualObjects([element attributeForName:attribute].stringValue,
+                @"image.png?name=a'b&keep=c&t=1234#logo");
+            XCTAssertEqualObjects([element attributeForName:@"alt"].stringValue, @"preserved");
+            XCTAssertEqual(element.attributes.count, 2u);
+        }
+    }
+}
+
+- (void)testResourceURLMayContainTheOtherAttributeQuote {
+    NSString *html = @"<img src=\"John's%20photo.png\" alt='preserved'/>";
+    NSSet *paths = MPLocalFilePathsInHTML(html, self.baseURL);
+    XCTAssertEqualObjects(paths, [NSSet setWithObject:@"/Users/test/docs/John's photo.png"]);
+    NSString *result = MPApplyCacheBusting(html,
+        @{@"/Users/test/docs/John's photo.png": @1234}, self.baseURL);
+    NSError *error = nil;
+    NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:result
+        options:NSXMLNodeLoadExternalEntitiesNever error:&error];
+    XCTAssertNotNil(document, @"%@", error);
+    XCTAssertEqualObjects([document.rootElement attributeForName:@"src"].stringValue,
+        @"John's%20photo.png?t=1234");
+    XCTAssertEqualObjects([document.rootElement attributeForName:@"alt"].stringValue, @"preserved");
+}
+
+- (void)testEmptyResourceAttributesDoNotWatchOrRewriteTheBaseDirectory {
+    NSString *html = @"<img src=''><link href=\"\"/>";
+    XCTAssertEqual(MPLocalFilePathsInHTML(html, self.baseURL).count, 0u);
+    XCTAssertEqualObjects(MPApplyCacheBusting(html,
+        @{@"/Users/test/docs": @1234}, self.baseURL), html);
+}
+
+- (void)testUnencodedResourcePathsAreNormalizedForWatchingAndCacheBusting
+{
+    for (NSString *tag in @[@"img", @"link"]) {
+        NSString *attribute = [tag isEqualToString:@"img"] ? @"src" : @"href";
+        for (NSString *name in @[@"my photo.png", @"été photo.png", @"my%20photo.png"]) {
+            NSString *html = [NSString stringWithFormat:
+                @"<%@ %@=\"%@?variant=dark&amp;t=old#frame\" alt=\"preserved\"/>", tag, attribute, name];
+            NSString *path = [@"/Users/test/docs" stringByAppendingPathComponent:name.stringByRemovingPercentEncoding];
+            XCTAssertEqualObjects(MPLocalFilePathsInHTML(html, self.baseURL), [NSSet setWithObject:path]);
+            NSString *result = MPApplyCacheBusting(html, @{path: @1234}, self.baseURL);
+            NSError *error = nil;
+            NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:result
+                options:NSXMLNodeLoadExternalEntitiesNever error:&error];
+            XCTAssertNotNil(document, @"%@", error);
+            NSString *resource = [document.rootElement attributeForName:attribute].stringValue;
+            XCTAssertTrue([resource containsString:@"%20photo.png?variant=dark&t=1234#frame"], @"%@", resource);
+            XCTAssertFalse([resource containsString:@"%2520"]);
+            XCTAssertEqualObjects([document.rootElement attributeForName:@"alt"].stringValue, @"preserved");
+            // Exercise the same lookup a subsequent renderer pass performs.
+            XCTAssertEqualObjects(MPLocalFilePathsInHTML(result, self.baseURL), [NSSet setWithObject:path]);
+        }
+    }
+}
+
 @end

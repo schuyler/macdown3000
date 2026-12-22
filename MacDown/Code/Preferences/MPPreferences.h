@@ -58,9 +58,11 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 @property (assign) BOOL editorAutoSave;
 @property (assign) BOOL editorScrollsPastEnd;
 @property (assign) BOOL editorEnsuresNewlineAtEndOfFile;
+@property (assign) BOOL editorShowsInvisibleCharacters;
 @property (assign) NSInteger editorUnorderedListMarkerType;
 
 @property (assign) BOOL previewZoomRelativeToBaseFontSize;
+@property (assign) CGFloat documentZoomLevel;
 
 @property (assign) NSString *htmlTemplateName;
 @property (assign) NSString *htmlStyleName;
@@ -68,6 +70,7 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 @property (assign) NSString *htmlDarkStyleName;
 @property (assign) BOOL htmlDetectFrontMatter;
 @property (assign) BOOL htmlTaskList;
+@property (assign) BOOL htmlHideHorizontalRules;
 @property (assign) BOOL htmlHardWrap;
 @property (assign) BOOL htmlMathJax;
 @property (assign) BOOL htmlMathJaxInlineDollar;
@@ -97,8 +100,14 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 - (void)setHtmlStyleName:(NSString *)styleName
        forDarkAppearance:(BOOL)darkAppearance;
 
-// Convinience methods.
-@property (nonatomic, assign) NSArray *filesToOpen;
-@property (nonatomic, assign) NSString *pipedContentFileToOpen;
+@end
+
+
+// Composes user-facing preferences into the flag bitmasks Hoedown expects.
+// Implemented in MPDocument.m.
+@interface MPPreferences (Hoedown)
+
+@property (nonatomic, readonly) int extensionFlags;
+@property (nonatomic, readonly) int rendererFlags;
 
 @end

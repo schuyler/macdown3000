@@ -14,11 +14,13 @@ permissions:
 jobs:
   staple:
     name: Staple Notarization and Update Release
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history so we can check out any tag
 
       - name: Detect or use provided release tag
         env:
@@ -54,6 +56,14 @@ jobs:
 
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "TAG=$TAG" >> $GITHUB_ENV
+
+      - name: Checkout tag commit
+        run: |
+          # Under the release branch model, RC and release tags live on
+          # release/* branches, not main. Check out the tagged commit so
+          # CHANGELOG.md has the right content for release notes extraction.
+          echo "📌 Checking out ${{ env.TAG }}..."
+          git checkout "${{ env.TAG }}"
 
       - name: Get release info
         env:
@@ -241,6 +251,8 @@ jobs:
           echo "✅ Checksums generated"
 
       - name: Final comprehensive verification
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           echo "🔍 Running final comprehensive verification before publishing..."
 
@@ -262,6 +274,48 @@ jobs:
           echo "  ✓ Checking app bundle inside DMG..."
           hdiutil attach "$DMG_PATH" -mountpoint /tmp/final-verify -nobrowse -readonly
           codesign -vvv --deep --strict "/tmp/final-verify/MacDown 3000.app"
+
+          # Final gate: the published app MUST carry the file-access entitlement, or
+          # Move To / Save As… break with ViewBridge error 14 on macOS Sequoia and
+          # later (issue #302). Refuse to publish a build that lost it.
+          echo "  ✓ Checking app entitlements..."
+          FINAL_ENTITLEMENTS=$(codesign -d --entitlements :- "/tmp/final-verify/MacDown 3000.app" 2>/dev/null || true)
+          if [[ "$FINAL_ENTITLEMENTS" != *"com.apple.security.files.user-selected.read-write"* ]]; then
+            echo "::error::Published app is missing com.apple.security.files.user-selected.read-write entitlement"
+            echo "::error::This breaks NSSavePanel (Move To / Save As…) on macOS Sequoia and later. See issue #302."
+            echo "Entitlements found:"
+            echo "$FINAL_ENTITLEMENTS"
+            hdiutil detach /tmp/final-verify
+            exit 1
+          fi
+          echo "    Entitlement present: com.apple.security.files.user-selected.read-write"
+
+          # Verify Quick Look extension entitlements (issue #284)
+          echo "  ✓ Checking Quick Look extension entitlements..."
+          QL_APPEX_FINAL="/tmp/final-verify/MacDown 3000.app/Contents/PlugIns/MacDownQuickLook.appex"
+          if [ ! -d "$QL_APPEX_FINAL" ]; then
+            echo "::error::Quick Look extension not found in final verification"
+            hdiutil detach /tmp/final-verify
+            exit 1
+          fi
+          QL_FINAL_ENTITLEMENTS=$(codesign -d --entitlements :- "$QL_APPEX_FINAL" 2>/dev/null || true)
+          if [[ "$QL_FINAL_ENTITLEMENTS" != *"com.apple.security.app-sandbox"* ]]; then
+            echo "::error::Published Quick Look extension is missing com.apple.security.app-sandbox entitlement"
+            echo "::error::Without sandbox, macOS will not load the extension. See issue #284."
+            echo "Entitlements found:"
+            echo "$QL_FINAL_ENTITLEMENTS"
+            hdiutil detach /tmp/final-verify
+            exit 1
+          fi
+          echo "    Entitlement present: com.apple.security.app-sandbox (Quick Look extension)"
+
+          # Sparkle's nested components in the published app (issue #553)
+          echo "  ✓ Checking Sparkle component signatures..."
+          if ! bash Tools/verify_sparkle_signature.sh \
+                 "/tmp/final-verify/MacDown 3000.app" "$APPLE_TEAM_ID"; then
+            hdiutil detach /tmp/final-verify
+            exit 1
+          fi
 
           # Get app version for logging
           APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" \

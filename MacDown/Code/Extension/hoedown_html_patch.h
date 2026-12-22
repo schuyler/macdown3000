@@ -9,15 +9,12 @@
 #ifndef MacDown_hoedown_html_patch_h
 #define MacDown_hoedown_html_patch_h
 
+#include <hoedown/document.h>
+
 static unsigned int HOEDOWN_HTML_USE_TASK_LIST = (1 << 4);
 static unsigned int HOEDOWN_HTML_BLOCKCODE_LINE_NUMBERS = (1 << 5);
 static unsigned int HOEDOWN_HTML_BLOCKCODE_INFORMATION = (1 << 6);
-
-// Reset the checkbox index counter. Call this before rendering a document.
-void hoedown_patch_reset_checkbox_index(void);
-
-// Get the current checkbox index (for testing/debugging).
-int hoedown_patch_get_checkbox_index(void);
+static unsigned int HOEDOWN_HTML_HIDE_HORIZONTAL_RULES = (1 << 7);
 
 typedef struct hoedown_buffer hoedown_buffer;
 
@@ -27,6 +24,15 @@ typedef struct hoedown_html_renderer_state_extra {
     hoedown_buffer *(*language_addition)(const hoedown_buffer *language,
                                          void *owner);
     void *owner;
+
+    /* The data-checkbox-index of the next task list checkbox. Each render
+     * has its own state, so each numbers its checkboxes from 0. */
+    int checkbox_index;
+
+    /* When set, receives one character per task list checkbox, in the order
+     * of data-checkbox-index (' ' unchecked, 'x' checked, '-' indeterminate),
+     * and the checkboxes are written without their state. */
+    hoedown_buffer *checkbox_states;
 
 } hoedown_html_renderer_state_extra;
 
@@ -38,8 +44,23 @@ void hoedown_patch_render_listitem(
     hoedown_buffer *ob, const hoedown_buffer *text, hoedown_list_flags flags,
     const hoedown_renderer_data *data);
 
+void hoedown_patch_render_header(
+    hoedown_buffer *ob, const hoedown_buffer *content, int level,
+    const hoedown_renderer_data *data);
+
+// rndr_table_header replacement that omits the <thead> element entirely when
+// every header cell is empty (e.g. a table whose header row is `| | |`).
+void hoedown_patch_render_table_header(
+    hoedown_buffer *ob, const hoedown_buffer *content,
+    const hoedown_renderer_data *data);
+
 void hoedown_patch_render_toc_header(
      hoedown_buffer *ob, const hoedown_buffer *content, int level,
      const hoedown_renderer_data *data);
+
+// hrule replacement that emits nothing, for use when
+// HOEDOWN_HTML_HIDE_HORIZONTAL_RULES is set.
+void hoedown_patch_render_hrule_hidden(
+    hoedown_buffer *ob, const hoedown_renderer_data *data);
 
 #endif

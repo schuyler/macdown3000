@@ -26,9 +26,29 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 @property (strong) NSArray<NSNumber *> *editorHeaderLocations;
 @property (weak) WebView *preview;
 @property (strong) MPRenderer *renderer;
-@property (unsafe_unretained) MPEditorView *editor;
+@property (weak) MPEditorView *editor;
 @property (nonatomic) NSUInteger scrollOwner;  // Issue #342: MPScrollOwner enum
 - (void)updateHeaderLocations;
+// Issue #436: pure helpers for reference-point classification and sequence alignment
++ (NSArray<NSNumber *> *)editorReferenceKindsForMarkdown:(NSString *)markdown
+                                          outLineNumbers:(NSArray<NSNumber *> **)outLineNumbers;
++ (void)alignEditorYs:(NSArray<NSNumber *> *)editorYs
+          editorTypes:(NSArray<NSNumber *> *)editorTypes
+            previewYs:(NSArray<NSNumber *> *)previewYs
+         previewTypes:(NSArray<NSNumber *> *)previewTypes
+      alignedEditorYs:(NSArray<NSNumber *> **)outEditorYs
+     alignedPreviewYs:(NSArray<NSNumber *> **)outPreviewYs;
+// Pure geometry helper backing -syncScrollersToCursor (cursor-follow scroll sync)
++ (CGFloat)previewYForCursorY:(CGFloat)cursorDocumentY
+           editorContentHeight:(CGFloat)editorContentHeight
+           editorVisibleHeight:(CGFloat)editorVisibleHeight
+           editorScrollOffsetY:(CGFloat)editorScrollOffsetY
+          previewContentHeight:(CGFloat)previewContentHeight
+          previewVisibleHeight:(CGFloat)previewVisibleHeight
+        editorHeaderLocations:(NSArray<NSNumber *> *)editorHeaderLocations
+       webViewHeaderLocations:(NSArray<NSNumber *> *)webViewHeaderLocations;
+@property (strong) NSArray<NSNumber *> *webViewHeaderTypes;
+@property (strong) NSArray<NSNumber *> *editorHeaderTypes;
 - (void)syncScrollers;
 - (void)syncScrollersReverse;
 - (void)editorTextDidChange:(NSNotification *)notification;
@@ -51,6 +71,26 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 - (void)setSplitViewDividerLocation:(CGFloat)ratio;
 // Commit 8 (gap 9): MathJax render generation counter getter
 - (NSUInteger)mathJaxRenderGeneration;
+// Issue #441: mid-session Sync Panes toggle handling
+@property (nonatomic) BOOL lastKnownSyncScrolling;
+- (void)userDefaultsDidChange:(NSNotification *)notification;
+- (void)handleSyncScrollingEnabled;
+- (void)handleSyncScrollingDisabled;
+// Cursor-follow scroll sync
+- (void)syncScrollersToCursor;
+- (void)editorSelectionDidChange:(NSNotification *)notification;
+@end
+
+// Counts cursor-follow sync requests without touching any view geometry.
+@interface MPCursorSyncSpyDocument : MPDocument
+@property (nonatomic) NSUInteger cursorSyncCount;
+@end
+
+@implementation MPCursorSyncSpyDocument
+- (void)syncScrollersToCursor
+{
+    self.cursorSyncCount += 1;
+}
 @end
 
 @interface MPScrollSyncTests : XCTestCase
@@ -1285,6 +1325,99 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 }
 
 /**
+ * Runs everything already queued on the main queue, including work
+ * -editorSelectionDidChange: defers.
+ */
+- (void)drainMainQueue
+{
+    XCTestExpectation *drained = [self expectationWithDescription:@"main queue drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
+    [self waitForExpectationsWithTimeout:2 handler:nil];
+}
+
+/**
+ * A selection change that is not part of a text edit (click, arrow key) makes
+ * the preview follow the cursor.
+ */
+- (void)testSelectionChangeAloneFollowsCursor
+{
+    MPCursorSyncSpyDocument *doc = [[MPCursorSyncSpyDocument alloc] init];
+    MPPreferences *prefs = [MPPreferences sharedInstance];
+    BOOL savedSync = prefs.editorSyncScrolling;
+
+    @try
+    {
+        prefs.editorSyncScrolling = YES;
+        doc.scrollOwner = MPScrollOwnerNeither;
+
+        [doc editorSelectionDidChange:nil];
+        [self drainMainQueue];
+
+        XCTAssertEqual(doc.cursorSyncCount, (NSUInteger)1,
+                       @"A selection change with no text edit should follow the cursor");
+    }
+    @finally
+    {
+        prefs.editorSyncScrolling = savedSync;
+    }
+}
+
+/**
+ * NSTextView posts the selection change before the text change when the user
+ * types, within one event-loop turn. The selection change must not scroll the
+ * preview, or every keystroke jumps it before the re-render restores it.
+ */
+- (void)testSelectionChangeDuringTypingDoesNotFollowCursor
+{
+    MPCursorSyncSpyDocument *doc = [[MPCursorSyncSpyDocument alloc] init];
+    MPPreferences *prefs = [MPPreferences sharedInstance];
+    BOOL savedSync = prefs.editorSyncScrolling;
+
+    @try
+    {
+        prefs.editorSyncScrolling = YES;
+        doc.scrollOwner = MPScrollOwnerNeither;
+
+        [doc editorSelectionDidChange:nil];
+        [doc editorTextDidChange:nil];
+        [self drainMainQueue];
+
+        XCTAssertEqual(doc.cursorSyncCount, (NSUInteger)0,
+                       @"A selection change followed by a text change in the same turn is typing");
+    }
+    @finally
+    {
+        prefs.editorSyncScrolling = savedSync;
+    }
+}
+
+/**
+ * With Sync Panes off, the cursor is never followed.
+ */
+- (void)testSelectionChangeWithSyncOffDoesNotFollowCursor
+{
+    MPCursorSyncSpyDocument *doc = [[MPCursorSyncSpyDocument alloc] init];
+    MPPreferences *prefs = [MPPreferences sharedInstance];
+    BOOL savedSync = prefs.editorSyncScrolling;
+
+    @try
+    {
+        prefs.editorSyncScrolling = NO;
+        doc.scrollOwner = MPScrollOwnerNeither;
+
+        [doc editorSelectionDidChange:nil];
+        [self drainMainQueue];
+
+        XCTAssertEqual(doc.cursorSyncCount, (NSUInteger)0,
+                       @"Sync Panes off should suppress cursor-follow");
+    }
+    @finally
+    {
+        prefs.editorSyncScrolling = savedSync;
+    }
+}
+
+/**
  * A3 — willStartPreviewLiveScroll: sets scrollOwner to MPScrollOwnerPreview.
  * Issue #342: User-initiated preview scroll must claim preview ownership.
  */
@@ -1494,7 +1627,7 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 
     JSContext *context = [self jsContextWithScrollY:200 headerTops:@[@100]];
     JSValue *result = [context evaluateScript:script];
-    NSArray *locations = [result toArray];
+    NSArray *locations = [result[@"ys"] toArray];  // Issue #436: result is now {ys, kinds}
 
     XCTAssertEqual(locations.count, 1U, @"Should return one location");
     XCTAssertEqualWithAccuracy([[locations firstObject] floatValue], 300.0, 0.5,
@@ -1515,7 +1648,7 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 
     JSContext *context = [self jsContextWithScrollY:0 headerTops:@[@150]];
     JSValue *result = [context evaluateScript:script];
-    NSArray *locations = [result toArray];
+    NSArray *locations = [result[@"ys"] toArray];  // Issue #436: result is now {ys, kinds}
 
     XCTAssertEqual(locations.count, 1U, @"Should return one location");
     XCTAssertEqualWithAccuracy([[locations firstObject] floatValue], 150.0, 0.5,
@@ -1555,7 +1688,8 @@ static const NSUInteger MPScrollOwnerNeither = 2;
         @"};\n"];
 
     JSValue *result = [context evaluateScript:script];
-    NSArray *locations = [result toArray];
+    NSArray *locations = [result[@"ys"] toArray];  // Issue #436: result is now {ys, kinds}
+    NSArray *kinds = [result[@"kinds"] toArray];
 
     XCTAssertEqual(locations.count, 3U, @"Should return three locations");
     XCTAssertEqualWithAccuracy([locations[0] floatValue], 550.0, 0.5,
@@ -1564,6 +1698,9 @@ static const NSUInteger MPScrollOwnerNeither = 2;
                                @"Second header: 500+100=600");
     XCTAssertEqualWithAccuracy([locations[2] floatValue], 800.0, 0.5,
                                @"Third header: 500+300=800");
+    // Issue #436: kinds carry the header level parsed from tagName (H1/H2/H3).
+    XCTAssertEqualObjects(kinds, (@[@1, @2, @3]),
+                          @"kinds should be the header levels [1,2,3] in document order");
 }
 
 /**
@@ -1590,7 +1727,7 @@ static const NSUInteger MPScrollOwnerNeither = 2;
         @"};\n"];
 
     JSValue *result = [context evaluateScript:script];
-    NSArray *locations = [result toArray];
+    NSArray *locations = [result[@"ys"] toArray];  // Issue #436: result is now {ys, kinds}
 
     XCTAssertNotNil(locations, @"Result should not be nil for empty body");
     XCTAssertEqual(locations.count, 0U, @"Empty body should return empty array");
@@ -1617,10 +1754,103 @@ static const NSUInteger MPScrollOwnerNeither = 2;
         @"var document = {body: null, querySelectorAll: function(s){return [];}};\n"];
 
     JSValue *result = [context evaluateScript:script];
-    XCTAssertNoThrow((void)[result toArray],
+    XCTAssertNoThrow((void)[result[@"ys"] toArray],
                      @"Script with null document.body should not throw");
-    NSArray *locations = [result toArray];
+    NSArray *locations = [result[@"ys"] toArray];  // Issue #436: result is now {ys, kinds}
     XCTAssertEqual(locations.count, 0U, @"Null body should return empty array");
+}
+
+/**
+ * C6 — Paragraph and list-item detection: a <p> and an <li> inside a <ul> are
+ * detected as kind 7 and kind 8 respectively.
+ * Issue #436: density fix — paragraphs/list-items are additional reference-point kinds.
+ */
+- (void)testJSHeaderLocationsParagraphAndListItem
+{
+    NSString *script = [self loadUpdateHeaderLocationsScript];
+    if (!script) {
+        XCTFail(@"updateHeaderLocations.js not found in bundle");
+        return;
+    }
+
+    JSContext *context = [[JSContext alloc] init];
+    context.exceptionHandler = ^(JSContext *ctx, JSValue *exception) { };
+
+    [context evaluateScript:
+        @"var window = {scrollY: 0};\n"
+        @"var Node = {DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_PRECEDING: 2};\n"
+        @"var p0 = {getBoundingClientRect:function(){return {top:10};}, tagName:'P',\n"
+        @"          parentElement:null, children:[],\n"
+        @"          compareDocumentPosition:function(o){return o===li0?4:0;}};\n"
+        @"var li0 = {getBoundingClientRect:function(){return {top:50};}, tagName:'LI',\n"
+        @"           parentElement:null, children:[], textContent:'item',\n"
+        @"           compareDocumentPosition:function(o){return o===p0?2:0;}};\n"
+        @"var document = {\n"
+        @"    body: {},\n"
+        @"    querySelectorAll: function(sel) {\n"
+        @"        if (sel === 'h1, h2, h3, h4, h5, h6') return [];\n"
+        @"        if (sel === 'img') return [];\n"
+        @"        if (sel === 'p') return [p0];\n"
+        @"        if (sel === 'li') return [li0];\n"
+        @"        return [];\n"
+        @"    }\n"
+        @"};\n"];
+
+    JSValue *result = [context evaluateScript:script];
+    NSArray *locations = [result[@"ys"] toArray];
+    NSArray *kinds = [result[@"kinds"] toArray];
+
+    XCTAssertEqual(locations.count, 2U, @"Should return the paragraph and the list item");
+    XCTAssertEqualObjects(kinds, (@[@7, @8]),
+                          @"kinds should be [7 (paragraph), 8 (listitem)] in document order");
+    XCTAssertEqualWithAccuracy([locations[0] floatValue], 10.0, 0.5, @"paragraph y is scrollY(0)+top(10)");
+    XCTAssertEqualWithAccuracy([locations[1] floatValue], 50.0, 0.5, @"list item y is scrollY(0)+top(50)");
+}
+
+/**
+ * C7 — A <p> whose only content is a standalone <img> is NOT double-counted: it
+ * contributes one reference point (the image, kind 0), not also a paragraph (kind 7).
+ * Issue #436: double-counting the same visual line wastes an alignment slot.
+ */
+- (void)testJSHeaderLocationsStandaloneImageParagraphNotDoubleCounted
+{
+    NSString *script = [self loadUpdateHeaderLocationsScript];
+    if (!script) {
+        XCTFail(@"updateHeaderLocations.js not found in bundle");
+        return;
+    }
+
+    JSContext *context = [[JSContext alloc] init];
+    context.exceptionHandler = ^(JSContext *ctx, JSValue *exception) { };
+
+    [context evaluateScript:
+        @"var window = {scrollY: 0};\n"
+        @"var Node = {DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_PRECEDING: 2};\n"
+        @"var img0 = {tagName:'IMG', getBoundingClientRect:function(){return {top:20};},\n"
+        @"            compareDocumentPosition:function(o){return 0;}};\n"
+        @"var p0 = {getBoundingClientRect:function(){return {top:20};}, tagName:'P',\n"
+        @"          parentElement:null, children:[img0],\n"
+        @"          compareDocumentPosition:function(o){return 0;}};\n"
+        @"img0.parentElement = p0;\n"
+        @"var document = {\n"
+        @"    body: {},\n"
+        @"    querySelectorAll: function(sel) {\n"
+        @"        if (sel === 'h1, h2, h3, h4, h5, h6') return [];\n"
+        @"        if (sel === 'img') return [img0];\n"
+        @"        if (sel === 'p') return [p0];\n"
+        @"        if (sel === 'li') return [];\n"
+        @"        return [];\n"
+        @"    }\n"
+        @"};\n"];
+
+    JSValue *result = [context evaluateScript:script];
+    NSArray *locations = [result[@"ys"] toArray];
+    NSArray *kinds = [result[@"kinds"] toArray];
+
+    XCTAssertEqual(locations.count, 1U,
+                   @"A <p> wrapping only a standalone image must contribute exactly one reference point");
+    XCTAssertEqualObjects(kinds, (@[@0]),
+                          @"The single reference point must be the image (kind 0), not the paragraph (kind 7)");
 }
 
 #pragma mark - Issue #342: Group D — Header Array Alignment Safety
@@ -1677,15 +1907,31 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 - (void)testSyncScrollersOverwritesLastPreviewScrollTop
 {
     MPDocument *doc = [[MPDocument alloc] init];
+    NSScrollView *editorScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
+    MPEditorView *editor = [[MPEditorView alloc] initWithFrame:NSMakeRect(0, 0, 400, 1000)];
+    editorScroll.documentView = editor;
+    NSScrollView *previewScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
+    WebView *preview = [[WebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 1000)];
+    previewScroll.documentView = preview;
+    doc.editor = editor; doc.preview = preview;
+    doc.webViewHeaderLocations = @[]; doc.editorHeaderLocations = @[];
+    doc.lastPreviewScrollTop = 999;
+    [doc syncScrollers];
+    XCTAssertEqualWithAccuracy(doc.lastPreviewScrollTop, 0, 0.01);
+    XCTAssertEqualWithAccuracy(previewScroll.contentView.bounds.origin.y, doc.lastPreviewScrollTop, 0.01);
+}
+
+- (void)testSyncScrollersPreservesLastPreviewScrollTopWithZeroViewport
+{
+    MPDocument *doc = [[MPDocument alloc] init];
     doc.lastPreviewScrollTop = 999.0;
     doc.webViewHeaderLocations = @[];
     doc.editorHeaderLocations  = @[];
 
     [doc syncScrollers];
 
-    // With no scroll view, syncScrollers writes 0.0 — the point is it overwrites the stale value
-    XCTAssertEqualWithAccuracy(doc.lastPreviewScrollTop, 0.0, 0.01,
-                               @"syncScrollers should overwrite stale lastPreviewScrollTop with computed value");
+    // A missing/hidden viewport has no usable geometry. Preserve its last position.
+    XCTAssertEqualWithAccuracy(doc.lastPreviewScrollTop, 999.0, 0.01);
 }
 
 #pragma mark - Issue #342: Group F — Handler Method Existence
@@ -2022,6 +2268,945 @@ static const NSUInteger MPScrollOwnerNeither = 2;
 
     XCTAssertEqual([doc mathJaxRenderGeneration], (NSUInteger)0,
                    @"N1: _mathJaxRenderGeneration should be 0 on a fresh document");
+}
+
+#pragma mark - Group O — Issue #441: Sync Panes mid-session toggle
+
+/**
+ * O1 — Disabling Sync Panes mid-session resets scroll ownership to Neither.
+ *
+ * Issue #441: while sync was ON, typing sets scrollOwner = Editor. If that
+ * ownership lingers after the user disables Sync Panes, the panes are not truly
+ * independent. handleSyncScrollingDisabled must clear it back to Neither.
+ */
+- (void)testDisableSyncResetsOwnershipToNeither
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+    doc.scrollOwner = MPScrollOwnerEditor;
+
+    [doc handleSyncScrollingDisabled];
+
+    XCTAssertEqual(doc.scrollOwner, MPScrollOwnerNeither,
+                   @"O1: disabling Sync Panes should reset scrollOwner to Neither");
+}
+
+/**
+ * O2 — Disabling Sync Panes is safe (and a no-op on lastPreviewScrollTop) when
+ * there is no preview scroll view, as in a headless document.
+ *
+ * Issue #441: the position recapture is guarded on the preview's scroll view, so
+ * a headless document must not crash and must leave the stored value untouched.
+ */
+- (void)testDisableSyncWithNilPreviewDoesNotCrash
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+    doc.lastPreviewScrollTop = 123.0;
+
+    XCTAssertNoThrow([doc handleSyncScrollingDisabled],
+                     @"O2: disabling Sync Panes must not crash without a preview");
+    XCTAssertEqualWithAccuracy(doc.lastPreviewScrollTop, 123.0, 0.01,
+                               @"O2: lastPreviewScrollTop unchanged when preview is nil");
+}
+
+/**
+ * O3 — Enabling Sync Panes is a no-op (and safe) when the renderer is nil.
+ *
+ * Issue #441: handleSyncScrollingEnabled must bail out early on a not-yet-loaded
+ * document rather than attempting to sync against absent views.
+ */
+- (void)testEnableSyncWithNilRendererIsNoOp
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+    doc.scrollOwner = MPScrollOwnerNeither;
+
+    XCTAssertNoThrow([doc handleSyncScrollingEnabled],
+                     @"O3: enabling Sync Panes must not crash without a renderer");
+    XCTAssertEqual(doc.scrollOwner, MPScrollOwnerNeither,
+                   @"O3: ownership stays Neither when there is nothing to sync");
+}
+
+/**
+ * O4 — Enabling Sync Panes does not steal ownership during an active preview drag.
+ *
+ * Issue #441: if the user is live-scrolling the preview (scrollOwner == Preview)
+ * when sync is toggled on, the re-sync must defer rather than fight the drag.
+ */
+- (void)testEnableSyncDoesNotStealActivePreviewOwnership
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+    doc.renderer = [[MPRenderer alloc] init];
+    doc.scrollOwner = MPScrollOwnerPreview;
+
+    [doc handleSyncScrollingEnabled];
+
+    XCTAssertEqual(doc.scrollOwner, MPScrollOwnerPreview,
+                   @"O4: enabling sync must not seize ownership during a preview drag");
+}
+
+/**
+ * O5 — Enabling Sync Panes from the quiescent state brackets the re-sync in
+ * Editor ownership and returns to Neither.
+ *
+ * Issue #441: with a renderer present and empty header arrays, the forward
+ * re-sync runs and leaves the document quiescent so both directions resume.
+ */
+- (void)testEnableSyncReturnsToNeitherAfterResync
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+    doc.renderer = [[MPRenderer alloc] init];
+    doc.editorHeaderLocations = @[];
+    doc.webViewHeaderLocations = @[];
+    doc.scrollOwner = MPScrollOwnerNeither;
+
+    XCTAssertNoThrow([doc handleSyncScrollingEnabled],
+                     @"O5: enabling sync should re-sync without crashing");
+    XCTAssertEqual(doc.scrollOwner, MPScrollOwnerNeither,
+                   @"O5: ownership returns to Neither after the re-sync");
+}
+
+/**
+ * O6 — A fresh document seeds lastKnownSyncScrolling from the live preference so
+ * the first defaults-change notification is not misread as a transition.
+ *
+ * Issue #441: prevents a spurious settle/re-sync on the first unrelated defaults
+ * change of the session.
+ */
+- (void)testLastKnownSyncScrollingSeededFromPreference
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+
+    XCTAssertEqual(doc.lastKnownSyncScrolling,
+                   [MPPreferences sharedInstance].editorSyncScrolling,
+                   @"O6: lastKnownSyncScrolling should match the live preference at init");
+}
+
+/**
+ * O7 — userDefaultsDidChange: only reacts to a genuine Sync Panes transition.
+ *
+ * Issue #441: edge detection must compare against the cached value. Here we
+ * simulate "sync was ON, now OFF": prime the cached value to YES, force the live
+ * preference OFF, and verify the disable path ran (ownership reset to Neither).
+ * A second call with no further change must not re-trigger. The preference is
+ * saved and restored so the test does not leak state to other tests.
+ */
+- (void)testUserDefaultsChangeReactsOnlyToSyncTransition
+{
+    MPDocument *doc = [[MPDocument alloc] init];
+    MPPreferences *prefs = [MPPreferences sharedInstance];
+    BOOL savedSync = prefs.editorSyncScrolling;
+
+    @try
+    {
+        // Simulate the mid-session disable: cache says ON, live preference is OFF.
+        prefs.editorSyncScrolling = NO;
+        doc.lastKnownSyncScrolling = YES;
+        doc.scrollOwner = MPScrollOwnerEditor;
+
+        [doc userDefaultsDidChange:nil];
+
+        XCTAssertFalse(doc.lastKnownSyncScrolling,
+                       @"O7: cached value should update to the new (OFF) state");
+        XCTAssertEqual(doc.scrollOwner, MPScrollOwnerNeither,
+                       @"O7: the disable transition should have settled ownership");
+
+        // No further change: a second call must be a no-op for the transition.
+        doc.scrollOwner = MPScrollOwnerEditor;
+        [doc userDefaultsDidChange:nil];
+        XCTAssertEqual(doc.scrollOwner, MPScrollOwnerEditor,
+                       @"O7: no transition means handleSyncScrollingDisabled is not re-run");
+    }
+    @finally
+    {
+        prefs.editorSyncScrolling = savedSync;
+    }
+}
+
+#pragma mark - Issue #436: Group P — Editor reference classifier (pure)
+
+/**
+ * Helper: classify markdown into reference-point kind codes via the pure classifier.
+ */
+- (NSArray<NSNumber *> *)kindsFor:(NSString *)markdown
+{
+    NSArray<NSNumber *> *lines = nil;
+    return [MPDocument editorReferenceKindsForMarkdown:markdown outLineNumbers:&lines];
+}
+
+// --- ATX headers and clamping ---
+
+- (void)testClassifierATXLevels
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n## B\n### C\n#### D\n##### E\n###### F"],
+                          (@[@1, @2, @3, @4, @5, @6]),
+                          @"A1: ATX header kind equals the hash count (Issue #436)");
+}
+
+- (void)testClassifierSevenHashesNotHeader
+{
+    // Issue #436 density fix: 7+ hashes is ordinary paragraph text, so it's now a
+    // paragraph reference point (kind 7) rather than no reference point at all.
+    XCTAssertEqualObjects([self kindsFor:@"####### G"], (@[@7]),
+                          @"A2: 7 hashes is not a header in CommonMark/Hoedown, so it's treated as a paragraph (Issue #436)");
+}
+
+- (void)testClassifierEightHashesNotHeader
+{
+    XCTAssertEqualObjects([self kindsFor:@"######## H"], (@[@7]),
+                          @"A3: 8 hashes is not a header, so it's treated as a paragraph (Issue #436)");
+}
+
+- (void)testClassifierATXRequiresSpace
+{
+    XCTAssertEqualObjects([self kindsFor:@"#NoSpace"], (@[@7]),
+                          @"A4: ATX header requires a space after the hashes; without it, this is paragraph text (Issue #436)");
+}
+
+- (void)testClassifierBareHashNotHeader
+{
+    // A bare "#" with nothing after it fails the ATX regex (which requires \s after the
+    // hashes) and is ordinary (empty-looking but non-blank) paragraph text.
+    XCTAssertEqualObjects([self kindsFor:@"#"], (@[@7]),
+                          @"A5: a bare '#' with no following space/text is not a header, so it's a paragraph (Issue #436)");
+}
+
+- (void)testClassifierATXLeadingSpacesAllowed
+{
+    XCTAssertEqualObjects([self kindsFor:@"   ### C"], (@[@3]),
+                          @"A7: 0-3 leading spaces are allowed before ATX hashes (Issue #436)");
+}
+
+- (void)testClassifierATXFourLeadingSpacesNotHeader
+{
+    // 4-space indented code is not detected as code by this classifier (it only tracks
+    // fences), so it falls through as ordinary paragraph text — a paragraph reference
+    // point, not a header.
+    XCTAssertEqualObjects([self kindsFor:@"    # C"], (@[@7]),
+                          @"A8: 4 leading spaces is indented code, not a header — treated as a paragraph (Issue #436)");
+}
+
+// --- Setext headers ---
+
+- (void)testClassifierSetextEqualsIsH1
+{
+    XCTAssertEqualObjects([self kindsFor:@"Title\n==="], (@[@1]),
+                          @"B1: '===' under a paragraph line is a level-1 setext header (Issue #436)");
+}
+
+- (void)testClassifierSetextDashIsH2
+{
+    XCTAssertEqualObjects([self kindsFor:@"Title\n---"], (@[@2]),
+                          @"B2: '---' under a paragraph line is a level-2 setext header (Issue #436)");
+}
+
+- (void)testClassifierSetextRequiresPrevContent
+{
+    XCTAssertEqualObjects([self kindsFor:@"\n---"], @[],
+                          @"B3: '---' with no preceding content is an HR, not a setext header (Issue #436)");
+}
+
+- (void)testClassifierSetextAfterBlankLineIsNotHeader
+{
+    // "Text" is a paragraph (line 0); the blank line commits it and breaks setext
+    // context, so the trailing '---' is an HR (no reference point), not a header.
+    XCTAssertEqualObjects([self kindsFor:@"Text\n\n---"], (@[@7]),
+                          @"B4: a blank line breaks setext context, so '---' is an HR, leaving just the paragraph (Issue #436)");
+}
+
+- (void)testClassifierEqualsAfterBlankIsNotHeader
+{
+    // "===" is not an HR pattern (hrRegex only matches runs of -, *, or _), and with no
+    // preceding paragraph context it isn't a setext underline either — so it falls
+    // through as its own paragraph line, giving two paragraph reference points.
+    XCTAssertEqualObjects([self kindsFor:@"Text\n\n==="], (@[@7, @7]),
+                          @"B5: '===' not directly under content is not a setext header — both lines are separate paragraphs (Issue #436)");
+}
+
+- (void)testClassifierTwoDashesSetext
+{
+    XCTAssertEqualObjects([self kindsFor:@"Text\n--"], (@[@2]),
+                          @"B6: two dashes under content is a setext header, not an HR (Issue #436)");
+}
+
+- (void)testClassifierMultipleSetext
+{
+    XCTAssertEqualObjects([self kindsFor:@"H1\n===\n\nH2\n---"], (@[@1, @2]),
+                          @"B7: multiple setext headers detected with correct levels (Issue #436)");
+}
+
+- (void)testClassifierSetextThenHR
+{
+    XCTAssertEqualObjects([self kindsFor:@"H\n---\n\n***"], (@[@2]),
+                          @"B8: setext header then HR yields just the header (Issue #436)");
+}
+
+- (void)testClassifierSetextWithLeadingAndTrailingSpaces
+{
+    XCTAssertEqualObjects([self kindsFor:@"Title\n   --- "], (@[@2]),
+                          @"B9: setext underline allows 0-3 leading spaces and trailing whitespace (Issue #436)");
+    XCTAssertEqualObjects([self kindsFor:@"Title\n  ==="], (@[@1]),
+                          @"B9: '===' underline allows leading spaces too (Issue #436)");
+}
+
+// --- HR vs setext (no reference points) ---
+
+- (void)testClassifierStandaloneDashHR
+{
+    // The leading '---' has no preceding content, so it's an HR (no reference point);
+    // "text" on the last line is still a paragraph reference point.
+    XCTAssertEqualObjects([self kindsFor:@"---\n\ntext"], (@[@7]),
+                          @"C1: a leading '---' is an HR, leaving just the trailing paragraph (Issue #436)");
+}
+
+- (void)testClassifierAsteriskHR
+{
+    XCTAssertEqualObjects([self kindsFor:@"***"], @[], @"C2: '***' is an HR (Issue #436)");
+}
+
+- (void)testClassifierSpacedDashHR
+{
+    XCTAssertEqualObjects([self kindsFor:@"- - -"], @[],
+                          @"C4: '- - -' is an HR, not a setext underline (Issue #436)");
+}
+
+- (void)testClassifierHRAfterATX
+{
+    XCTAssertEqualObjects([self kindsFor:@"# H\n\n---"], (@[@1]),
+                          @"C5: ATX header followed by an HR yields just the header (Issue #436)");
+}
+
+- (void)testClassifierHeadingThenDashesIsHR
+{
+    XCTAssertEqualObjects([self kindsFor:@"# H\n---"], (@[@1]),
+                          @"An ATX heading is not paragraph text, so a following '---' is an HR (Issue #436)");
+}
+
+// --- Fenced code blocks ---
+
+- (void)testClassifierBacktickFenceSkipsHeaders
+{
+    XCTAssertEqualObjects([self kindsFor:@"# Real\n\n```\n# Fake\n## Fake\n```\n\n## Real2"],
+                          (@[@1, @2]),
+                          @"D1: headers inside a backtick fence are skipped (Issue #436)");
+}
+
+- (void)testClassifierTildeFenceSkipsHeaders
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n~~~\n# Fake\n~~~\n\n## B"],
+                          (@[@1, @2]),
+                          @"D2: headers inside a tilde fence are skipped (Issue #436)");
+}
+
+- (void)testClassifierFenceWithInfoString
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n```objc\n# Fake\n```\n\n## B"],
+                          (@[@1, @2]),
+                          @"D3: a fence with an info string still skips its contents (Issue #436)");
+}
+
+- (void)testClassifierUnclosedFenceAtEOFSkipsRest
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n```\n# Fake\n## Fake"],
+                          (@[@1]),
+                          @"D4: an unclosed fence at EOF swallows the remaining headers (Issue #436)");
+}
+
+- (void)testClassifierBacktickDoesNotCloseTildeFence
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n~~~\n# Fake\n```\n## StillFake\n~~~\n\n## B"],
+                          (@[@1, @2]),
+                          @"D5: a backtick line does not close a tilde fence (Issue #436)");
+}
+
+- (void)testClassifierClosingFenceLengthRule
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n````\n# Fake\n```\n## StillFake\n````\n\n## B"],
+                          (@[@1, @2]),
+                          @"D6: a closing fence must be at least as long as the opening fence (Issue #436)");
+}
+
+- (void)testClassifierFourBacktickFence
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n````\n# Fake\n````\n\n## B"],
+                          (@[@1, @2]),
+                          @"D7: a 4-backtick fence opens and closes normally (Issue #436)");
+}
+
+- (void)testClassifierFenceThreeLeadingSpaces
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n   ```\n# Fake\n   ```\n\n## B"],
+                          (@[@1, @2]),
+                          @"D8: 0-3 leading spaces are allowed on a fence marker (Issue #436)");
+}
+
+- (void)testClassifierFourLeadingSpacesIsNotAFence
+{
+    // The 4-space-indented "    ```" is not recognized as a fence marker, so it is
+    // ordinary paragraph text (a paragraph reference point) and '# Fake' right after it
+    // is a real ATX header, not swallowed code.
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n    ```\n# Fake\n\n## B"],
+                          (@[@1, @7, @1, @2]),
+                          @"D9: a 4-space-indented marker is not a fence, so '# Fake' is a real header (Issue #436)");
+}
+
+- (void)testClassifierImageInsideFenceSkipped
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n\n```\n![x](y.png)\n```\n\n## B"],
+                          (@[@1, @2]),
+                          @"D11: a standalone image inside a fence is skipped (Issue #436)");
+}
+
+// --- Images ---
+
+- (void)testClassifierStandaloneInlineImage
+{
+    XCTAssertEqualObjects([self kindsFor:@"![alt](img.png)"], (@[@0]),
+                          @"E1: a whole-line inline image is a reference point (Issue #436)");
+}
+
+- (void)testClassifierStandaloneRefImage
+{
+    XCTAssertEqualObjects([self kindsFor:@"![alt][ref]"], (@[@0]),
+                          @"E2: a whole-line reference image is a reference point (Issue #436)");
+}
+
+- (void)testClassifierInlineImageInTextIgnored
+{
+    // The image itself isn't standalone, but the line is still ordinary paragraph
+    // text, so it now yields a paragraph reference point rather than nothing.
+    XCTAssertEqualObjects([self kindsFor:@"text ![x](y.png) more"], (@[@7]),
+                          @"E3: an image inline with text is not an image reference point, but the line is a paragraph (Issue #436)");
+}
+
+- (void)testClassifierImageWithTrailingTextIgnored
+{
+    XCTAssertEqualObjects([self kindsFor:@"![x](y.png) caption"], (@[@7]),
+                          @"E5: an image with trailing text is not standalone, but the line is a paragraph (Issue #436)");
+}
+
+- (void)testClassifierHeaderThenImage
+{
+    XCTAssertEqualObjects([self kindsFor:@"# H\n\n![x](y.png)"], (@[@1, @0]),
+                          @"E6: header then standalone image yields [H1, image] (Issue #436)");
+}
+
+// --- Mixed / integration ---
+
+- (void)testClassifierComplexDocument
+{
+    NSString *md = @"# Main\n\nintro\n\n## Sec\n\n![Fig](f.png)\n\n"
+                   @"text ![inline](s.png) text\n\n---\n\n### Sub\n\n![Fig2][f2]\n\n[f2]: f2.png";
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:md outLineNumbers:&lines];
+
+    // Issue #436 density fix: "intro", "text ![inline](s.png) text", and
+    // "[f2]: f2.png" are all ordinary paragraph text lines, so they now also
+    // contribute paragraph reference points (kind 7) alongside the headers and
+    // standalone images.
+    XCTAssertEqualObjects(kinds, (@[@1, @7, @2, @0, @7, @3, @0, @7]),
+                          @"F1: mixed document yields headers, standalone images, and paragraphs (Issue #436)");
+    XCTAssertEqual(lines.count, kinds.count,
+                   @"F1: line numbers must run parallel to kinds (Issue #436)");
+    for (NSUInteger i = 1; i < lines.count; i++) {
+        XCTAssertGreaterThan(lines[i].unsignedIntegerValue, lines[i - 1].unsignedIntegerValue,
+                             @"F1: reference-point line numbers must be strictly increasing (Issue #436)");
+    }
+}
+
+- (void)testClassifierHeadersInsideAndOutsideFences
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n```\n## skip\n```\n### B\n\n~~~\n#### skip\n~~~\n##### C"],
+                          (@[@1, @3, @5]),
+                          @"F4: only headers outside fences are detected (Issue #436)");
+}
+
+- (void)testClassifierEmptyDocument
+{
+    XCTAssertEqualObjects([self kindsFor:@""], @[], @"F2: empty document has no reference points (Issue #436)");
+}
+
+- (void)testClassifierWhitespaceOnlyDocument
+{
+    XCTAssertEqualObjects([self kindsFor:@"\n\n\n"], @[],
+                          @"F3: whitespace-only document has no reference points (Issue #436)");
+}
+
+- (void)testClassifierTrailingNewlineNoExtraReference
+{
+    XCTAssertEqualObjects([self kindsFor:@"# A\n"], (@[@1]),
+                          @"A trailing newline must not add a spurious reference point (Issue #436)");
+}
+
+// --- Paragraphs ---
+
+- (void)testClassifierSingleLineParagraphBetweenHeaders
+{
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:@"# H1\n\ntext\n\n## H2"
+                                                                outLineNumbers:&lines];
+    XCTAssertEqualObjects(kinds, (@[@1, @7, @2]),
+                          @"H1: a single-line paragraph between two headers is a paragraph reference point (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0, @2, @4]),
+                          @"H1: the paragraph reference point is at its own line number (Issue #436)");
+}
+
+- (void)testClassifierMultiLineParagraphIsOneReferencePoint
+{
+    XCTAssertEqualObjects([self kindsFor:@"line one\nline two\nline three"], (@[@7]),
+                          @"H2: a multi-line paragraph (no blank line between lines) yields exactly one paragraph reference point (Issue #436)");
+}
+
+- (void)testClassifierMultiLineParagraphAtFirstLine
+{
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:@"line one\nline two\nline three"
+                                                                outLineNumbers:&lines];
+    XCTAssertEqualObjects(kinds, (@[@7]),
+                          @"H2b: multi-line paragraph yields one paragraph reference point (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0]),
+                          @"H2b: the paragraph reference point is at the FIRST line of the paragraph (Issue #436)");
+}
+
+- (void)testClassifierTwoParagraphsSeparatedByBlankLine
+{
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:@"para one\n\npara two"
+                                                                outLineNumbers:&lines];
+    XCTAssertEqualObjects(kinds, (@[@7, @7]),
+                          @"H3: two paragraphs separated by a blank line yield two paragraph reference points (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0, @2]),
+                          @"H3: each paragraph reference point is at its own first line (Issue #436)");
+}
+
+- (void)testClassifierParagraphThenSetextIsOnlyHeader
+{
+    XCTAssertEqualObjects([self kindsFor:@"Some Text\n==="], (@[@1]),
+                          @"H4: a paragraph line immediately followed by a setext underline yields ONLY the header, "
+                          @"not also a paragraph reference point (Issue #436)");
+}
+
+- (void)testClassifierParagraphThenOrdinaryLineNoExtraParagraph
+{
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:@"first line\nsecond line"
+                                                                outLineNumbers:&lines];
+    XCTAssertEqualObjects(kinds, (@[@7]),
+                          @"H5: a paragraph line followed by an ordinary (non-setext) line yields one paragraph "
+                          @"reference point, not two (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0]),
+                          @"H5: the paragraph reference point is at the first line (Issue #436)");
+}
+
+- (void)testClassifierStandaloneImageNotDoubleCountedAsParagraph
+{
+    XCTAssertEqualObjects([self kindsFor:@"text before\n\n![alt](img.png)\n\ntext after"],
+                          (@[@7, @0, @7]),
+                          @"H9: a standalone image adjacent to paragraph text is counted once as an image, "
+                          @"not also as a paragraph (Issue #436)");
+}
+
+// --- List items ---
+
+- (void)testClassifierUnorderedListThreeItems
+{
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:@"- one\n- two\n- three"
+                                                                outLineNumbers:&lines];
+    XCTAssertEqualObjects(kinds, (@[@8, @8, @8]),
+                          @"H6: an unordered list with 3 items yields 3 list-item reference points (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0, @1, @2]),
+                          @"H6: one list-item reference point per marker line (Issue #436)");
+}
+
+- (void)testClassifierOrderedListItems
+{
+    XCTAssertEqualObjects([self kindsFor:@"1. one\n2. two"], (@[@8, @8]),
+                          @"H7: an ordered list yields list-item reference points (Issue #436)");
+    XCTAssertEqualObjects([self kindsFor:@"1) one\n2) two"], (@[@8, @8]),
+                          @"H7b: ')' is also a valid ordered-list delimiter (Issue #436)");
+}
+
+- (void)testClassifierListItemThenDashesNotSetext
+{
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:@"- item\n---"
+                                                                outLineNumbers:&lines];
+    XCTAssertEqualObjects(kinds, (@[@8]),
+                          @"H8: a list item followed by '---' is not retroactively turned into a setext header — "
+                          @"the list item is emitted, and '---' is treated as an HR, not a header (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0]),
+                          @"H8: the list-item reference point is at the marker line (Issue #436)");
+}
+
+- (void)testClassifierListItemContinuationLineNoExtraReference
+{
+    XCTAssertEqualObjects([self kindsFor:@"- item one\n  continued text\n- item two"], (@[@8, @8]),
+                          @"H10: an indented continuation line of a list item is not a separate reference point (Issue #436)");
+}
+
+// --- Mixed / integration ---
+
+- (void)testClassifierFullMixedDocument
+{
+    NSString *md = @"# Section One\n\nintro paragraph\n\n"
+                   @"- alpha\n- beta\n- gamma\n\n"
+                   @"## Section Two\n\n"
+                   @"1. first\n2. second\n\n"
+                   @"![Figure](fig.png)\n\n"
+                   @"closing paragraph line one\nclosing paragraph line two";
+    NSArray<NSNumber *> *lines = nil;
+    NSArray<NSNumber *> *kinds = [MPDocument editorReferenceKindsForMarkdown:md outLineNumbers:&lines];
+
+    // Hand-traced line numbers (0-indexed):
+    //  0: # Section One         -> H1
+    //  1: (blank)
+    //  2: intro paragraph       -> paragraph
+    //  3: (blank)
+    //  4: - alpha                -> list item
+    //  5: - beta                 -> list item
+    //  6: - gamma                -> list item
+    //  7: (blank)
+    //  8: ## Section Two        -> H2
+    //  9: (blank)
+    // 10: 1. first                -> list item
+    // 11: 2. second               -> list item
+    // 12: (blank)
+    // 13: ![Figure](fig.png)    -> image
+    // 14: (blank)
+    // 15: closing paragraph line one   -> paragraph (first line)
+    // 16: closing paragraph line two   (continuation, not a reference point)
+    XCTAssertEqualObjects(kinds, (@[@1, @7, @8, @8, @8, @2, @8, @8, @0, @7]),
+                          @"H11: full mixed document matches hand-traced kinds (Issue #436)");
+    XCTAssertEqualObjects(lines, (@[@0, @2, @4, @5, @6, @8, @10, @11, @13, @15]),
+                          @"H11: full mixed document matches hand-traced line numbers (Issue #436)");
+}
+
+#pragma mark - Issue #436: Group Q — Reference-point aligner (LCS)
+
+/**
+ * Helper: run the pure aligner and assert both aligned outputs.
+ */
+- (void)assertAlignEditorYs:(NSArray *)eY types:(NSArray *)eT
+                  previewYs:(NSArray *)pY types:(NSArray *)pT
+              expectEditor:(NSArray *)wantE expectPreview:(NSArray *)wantP
+                    message:(NSString *)msg
+{
+    NSArray<NSNumber *> *outE = nil, *outP = nil;
+    [MPDocument alignEditorYs:eY editorTypes:eT previewYs:pY previewTypes:pT
+              alignedEditorYs:&outE alignedPreviewYs:&outP];
+    XCTAssertEqualObjects(outE, wantE, @"%@ (editor)", msg);
+    XCTAssertEqualObjects(outP, wantP, @"%@ (preview)", msg);
+    XCTAssertEqual(outE.count, outP.count, @"%@ (outputs must be equal length)", msg);
+}
+
+- (void)testAlignIdenticalIsNoOp
+{
+    [self assertAlignEditorYs:@[@10, @20, @30] types:@[@1, @1, @1]
+                    previewYs:@[@11, @21, @31] types:@[@1, @1, @1]
+                 expectEditor:@[@10, @20, @30] expectPreview:@[@11, @21, @31]
+                      message:@"G1: identical kind sequences align fully (Issue #436)"];
+}
+
+- (void)testAlignLevelMismatchStillMatches
+{
+    [self assertAlignEditorYs:@[@10, @20] types:@[@1, @2]
+                    previewYs:@[@11, @21] types:@[@2, @3]
+                 expectEditor:@[@10, @20] expectPreview:@[@11, @21]
+                      message:@"G2: headers match on coarse class regardless of level (Issue #436)"];
+}
+
+- (void)testAlignExtraImageOnEditorMid
+{
+    [self assertAlignEditorYs:@[@10, @20, @30] types:@[@1, @0, @1]
+                    previewYs:@[@11, @31] types:@[@1, @1]
+                 expectEditor:@[@10, @30] expectPreview:@[@11, @31]
+                      message:@"G3: an unmatched mid-document editor point is dropped from both (Issue #436)"];
+}
+
+- (void)testAlignExtraImageOnPreviewMid
+{
+    [self assertAlignEditorYs:@[@10, @30] types:@[@1, @1]
+                    previewYs:@[@11, @21, @31] types:@[@1, @0, @1]
+                 expectEditor:@[@10, @30] expectPreview:@[@11, @31]
+                      message:@"G4: an unmatched mid-document preview point is dropped from both (Issue #436)"];
+}
+
+- (void)testAlignMultipleDivergences
+{
+    [self assertAlignEditorYs:@[@10, @20, @30, @40] types:@[@1, @1, @0, @1]
+                    previewYs:@[@11, @31, @41] types:@[@1, @0, @1]
+                 expectEditor:@[@10, @30, @40] expectPreview:@[@11, @31, @41]
+                      message:@"G5: alignment realigns around multiple divergences (Issue #436)"];
+}
+
+- (void)testAlignTotalMismatchEmpty
+{
+    [self assertAlignEditorYs:@[@10] types:@[@0]
+                    previewYs:@[@11] types:@[@1]
+                 expectEditor:@[] expectPreview:@[]
+                      message:@"G6: image-vs-header with no common class yields empty alignment (Issue #436)"];
+}
+
+- (void)testAlignEmptyInputs
+{
+    [self assertAlignEditorYs:@[] types:@[]
+                    previewYs:@[] types:@[]
+                 expectEditor:@[] expectPreview:@[]
+                      message:@"G7: empty inputs yield empty outputs (Issue #436)"];
+}
+
+- (void)testAlignSingleMatch
+{
+    [self assertAlignEditorYs:@[@10] types:@[@1]
+                    previewYs:@[@11] types:@[@1]
+                 expectEditor:@[@10] expectPreview:@[@11]
+                      message:@"G8: a single matching pair aligns (Issue #436)"];
+}
+
+- (void)testAlignOneSideEmpty
+{
+    [self assertAlignEditorYs:@[@10, @20] types:@[@1, @1]
+                    previewYs:@[] types:@[]
+                 expectEditor:@[] expectPreview:@[]
+                      message:@"G9: when one side is empty the alignment is empty (Issue #436)"];
+}
+
+- (void)testAlignTypesAbsentFallsBackToTruncation
+{
+    [self assertAlignEditorYs:@[@10, @20, @30] types:nil
+                    previewYs:@[@11, @21] types:nil
+                 expectEditor:@[@10, @20] expectPreview:@[@11, @21]
+                      message:@"G10: missing types fall back to MIN-count truncation (Issue #436)"];
+}
+
+- (void)testAlignTypesCountMismatchFallsBackToTruncation
+{
+    [self assertAlignEditorYs:@[@10, @20, @30] types:@[@1, @1]
+                    previewYs:@[@11, @21, @31] types:@[@1, @1, @1]
+                 expectEditor:@[@10, @20, @30] expectPreview:@[@11, @21, @31]
+                      message:@"G11: inconsistent type counts fall back to MIN-count truncation (Issue #436)"];
+}
+
+- (void)testAlignParagraphDoesNotMatchHeader
+{
+    // Editor: [H1, Paragraph]; Preview: [H1, H2]. Even though the counts line up,
+    // a paragraph must never be treated as matching a header — only the H1 pair
+    // should align; the mismatched paragraph/H2 entries are dropped from both sides.
+    [self assertAlignEditorYs:@[@10, @20] types:@[@1, @7]
+                    previewYs:@[@11, @21] types:@[@1, @2]
+                 expectEditor:@[@10] expectPreview:@[@11]
+                      message:@"G12: a paragraph reference point never aligns with a header, even when counts match (Issue #436)"];
+}
+
+- (void)testAlignListItemDoesNotMatchParagraphOrHeader
+{
+    // Editor: [ListItem]; Preview: [Paragraph] — distinct classes, no match.
+    [self assertAlignEditorYs:@[@10] types:@[@8]
+                    previewYs:@[@11] types:@[@7]
+                 expectEditor:@[] expectPreview:@[]
+                      message:@"G13: a list-item reference point never aligns with a paragraph reference point (Issue #436)"];
+}
+
+#pragma mark - previewYForCursorY: (cursor-follow scroll sync geometry)
+
+/**
+ * No reference points on either side of the cursor: the whole document is one span.
+ * editorContentHeight=3000, editorVisibleHeight=1000, editorScrollOffsetY=0,
+ * previewContentHeight=4000, previewVisibleHeight=800, cursorDocumentY=200.
+ * percentBetweenHeaders = 200/3000 = 0.0667; matchingPreviewY = 4000*0.0667 = 266.67.
+ * cursorFraction = (200-0)/1000 = 0.2; previewY = 266.67 - 0.2*800 = 106.67.
+ */
+- (void)testPreviewYForCursorYNoReferencePoints
+{
+    CGFloat previewY = [MPDocument previewYForCursorY:200
+                                   editorContentHeight:3000
+                                   editorVisibleHeight:1000
+                                   editorScrollOffsetY:0
+                                  previewContentHeight:4000
+                                  previewVisibleHeight:800
+                                editorHeaderLocations:@[]
+                               webViewHeaderLocations:@[]];
+    XCTAssertEqualWithAccuracy(previewY, 106.67, 0.5,
+        @"With no reference points, previewY should follow the whole-document ratio, "
+        @"scaled from a viewport FRACTION (not a raw pixel offset)");
+}
+
+/**
+ * Regression test for the pane-scale bug: applying the cursor's raw pixel distance
+ * from the editor viewport's top directly as a preview pixel offset (instead of
+ * converting to a fraction of viewport height first) breaks whenever the editor and
+ * preview have different viewport heights — which they normally do, since they use
+ * different fonts/line heights. Same inputs as above, but with a much taller preview
+ * viewport (2400 instead of 800) to make a scale mismatch produce a clearly wrong
+ * (and easily distinguishable) answer if the bug regresses:
+ *   correct (fraction-based):  266.67 - 0.2*2400 = -213.33 -> clamped to 0
+ *   buggy (raw-pixel-based):   266.67 - 200       = 66.67
+ * These differ by far more than any reasonable tolerance, so this test fails loudly
+ * if the fraction conversion is ever dropped.
+ */
+- (void)testPreviewYForCursorYUsesViewportFractionNotRawPixels
+{
+    CGFloat previewY = [MPDocument previewYForCursorY:200
+                                   editorContentHeight:3000
+                                   editorVisibleHeight:1000
+                                   editorScrollOffsetY:0
+                                  previewContentHeight:4000
+                                  previewVisibleHeight:2400
+                                editorHeaderLocations:@[]
+                               webViewHeaderLocations:@[]];
+    XCTAssertEqualWithAccuracy(previewY, 0, 0.5,
+        @"previewY must be derived from the cursor's FRACTION of the editor viewport "
+        @"height, not its raw pixel distance from the viewport top — a raw-pixel "
+        @"calculation would return ~66.67 here instead of clamping to 0");
+}
+
+/**
+ * Cursor bracketed between two reference points (headers), with a nonzero editor
+ * scroll offset. editorHeaderLocations=[100, 500], webViewHeaderLocations=[150, 700].
+ * cursorDocumentY=300 falls between the two editor headers (100 and 500):
+ * percentBetweenHeaders = (300-100)/(500-100) = 0.5.
+ * matchingPreviewY = 150 + (700-150)*0.5 = 425.
+ * editorScrollOffsetY=250 (viewport scrolled so its top is at document Y=250);
+ * cursorFraction = (300-250)/1000 = 0.05.
+ * previewY = 425 - 0.05*800 = 385.
+ */
+- (void)testPreviewYForCursorYBetweenTwoHeaders
+{
+    CGFloat previewY = [MPDocument previewYForCursorY:300
+                                   editorContentHeight:3000
+                                   editorVisibleHeight:1000
+                                   editorScrollOffsetY:250
+                                  previewContentHeight:4000
+                                  previewVisibleHeight:800
+                                editorHeaderLocations:@[@100, @500]
+                               webViewHeaderLocations:@[@150, @700]];
+    XCTAssertEqualWithAccuracy(previewY, 385, 0.5,
+        @"previewY should interpolate between the two bracketing headers' preview "
+        @"positions, then offset by the cursor's viewport fraction");
+}
+
+/**
+ * Result must always be clamped within [0, previewContentHeight - previewVisibleHeight]
+ * even when the raw calculation would place the preview past the end of its content.
+ */
+- (void)testPreviewYForCursorYClampsToContentBounds
+{
+    CGFloat previewY = [MPDocument previewYForCursorY:2900
+                                   editorContentHeight:3000
+                                   editorVisibleHeight:1000
+                                   editorScrollOffsetY:2000
+                                  previewContentHeight:1000
+                                  previewVisibleHeight:800
+                                editorHeaderLocations:@[]
+                               webViewHeaderLocations:@[]];
+    XCTAssertGreaterThanOrEqual(previewY, 0,
+        @"previewY must never be negative");
+    XCTAssertLessThanOrEqual(previewY, 1000 - 800,
+        @"previewY must never scroll past the bottom of the preview's content");
+}
+
+- (void)testLargeAlignedDocumentPreservesEveryAnchor
+{
+    NSMutableArray *ys = [NSMutableArray array];
+    NSMutableArray *kinds = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 20000; i++) { [ys addObject:@(i)]; [kinds addObject:@7]; }
+    NSArray *editor = nil, *preview = nil;
+    [MPDocument alignEditorYs:ys editorTypes:kinds previewYs:ys previewTypes:kinds
+        alignedEditorYs:&editor alignedPreviewYs:&preview];
+    XCTAssertEqualObjects(editor, ys);
+    XCTAssertEqualObjects(preview, ys);
+}
+
+- (void)testLargeDivergentDocumentKeepsCompatibleMonotonicAnchors
+{
+    NSMutableArray *ys = [NSMutableArray array], *editorKinds = [NSMutableArray array], *previewKinds = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 5000; i++)
+    {
+        [ys addObject:@(i)]; [editorKinds addObject:@(i % 2 ? 7 : 8)];
+        [previewKinds addObject:@(i % 3 ? 7 : 8)];
+    }
+    NSArray *editor = nil, *preview = nil;
+    [MPDocument alignEditorYs:ys editorTypes:editorKinds previewYs:ys previewTypes:previewKinds
+        alignedEditorYs:&editor alignedPreviewYs:&preview];
+    XCTAssertGreaterThan(editor.count, 0);
+    XCTAssertEqual(editor.count, preview.count);
+    for (NSUInteger i = 0; i < editor.count; i++)
+    {
+        XCTAssertEqualObjects(editorKinds[[editor[i] unsignedIntegerValue]], previewKinds[[preview[i] unsignedIntegerValue]]);
+        if (i) { XCTAssertGreaterThan([editor[i] unsignedIntegerValue], [editor[i-1] unsignedIntegerValue]);
+            XCTAssertGreaterThan([preview[i] unsignedIntegerValue], [preview[i-1] unsignedIntegerValue]); }
+    }
+}
+
+- (void)testLargeDocumentIgnoresUnmatchedLeadingParagraph
+{
+    NSMutableArray *editorYs = [NSMutableArray arrayWithObject:@0];
+    NSMutableArray *previewYs = [NSMutableArray array];
+    NSMutableArray *editorKinds = [NSMutableArray arrayWithObject:@7];
+    NSMutableArray *previewKinds = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 1200; i++) {
+        [editorYs addObject:@(i + 1)]; [previewYs addObject:@(i)];
+        NSNumber *kind = @(i % 2 ? 7 : 1);
+        [editorKinds addObject:kind]; [previewKinds addObject:kind];
+    }
+    NSArray *editor = nil, *preview = nil;
+    [MPDocument alignEditorYs:editorYs editorTypes:editorKinds previewYs:previewYs previewTypes:previewKinds
+        alignedEditorYs:&editor alignedPreviewYs:&preview];
+    XCTAssertEqualObjects(editor, [editorYs subarrayWithRange:NSMakeRange(1, 1200)]);
+    XCTAssertEqualObjects(preview, previewYs);
+}
+
+- (void)testLargeDocumentFindsOptimalAnchorsWithoutCommonEdges
+{
+    // Distinct outer kinds prevent edge trimming. Greedy pairing would lose an anchor.
+    NSMutableArray *editorYs = [NSMutableArray arrayWithObject:@0];
+    NSMutableArray *previewYs = [NSMutableArray array];
+    NSMutableArray *ek = [NSMutableArray arrayWithObject:@7], *pk = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 1200; i++) {
+        [editorYs addObject:@(i + 1)]; [previewYs addObject:@(i)];
+        [ek addObject:@(i % 2 ? 7 : 1)]; [pk addObject:@(i % 2 ? 7 : 1)];
+    }
+    [editorYs addObject:@1201]; [ek addObject:@8];
+    [previewYs addObject:@1200]; [pk addObject:@0];
+    NSArray *editor = nil, *preview = nil;
+    [MPDocument alignEditorYs:editorYs editorTypes:ek previewYs:previewYs previewTypes:pk
+        alignedEditorYs:&editor alignedPreviewYs:&preview];
+    XCTAssertEqualObjects(editor, [editorYs subarrayWithRange:NSMakeRange(1, 1200)]);
+    XCTAssertEqualObjects(preview, [previewYs subarrayWithRange:NSMakeRange(0, 1200)]);
+}
+
+- (void)testJSClassifiesInlineAndStandaloneImageReferences
+{
+    NSString *script = [self loadUpdateHeaderLocationsScript];
+    XCTAssertNotNil(script);
+    JSContext *context = [[JSContext alloc] init];
+    [context evaluateScript:
+        @"function element(tag,nodes) {"
+         "  nodes=nodes||[];"
+         "  var e={tagName:tag,nodeType:1,"
+         "    children:nodes.filter(function(n){return n.nodeType===1}),"
+         "    firstChild:nodes[0]||null,"
+         "    getBoundingClientRect:function(){return {top:10}},"
+         "    compareDocumentPosition:function(){return 0}};"
+         "  nodes.forEach(function(n,i){n.parentElement=e;n.nextSibling=nodes[i+1]||null});"
+         "  return e;"
+         "}"
+         "function text(s){return {nodeType:3,nodeValue:s}}"
+         "var window={scrollY:0},Node={DOCUMENT_POSITION_FOLLOWING:4,DOCUMENT_POSITION_PRECEDING:2};"
+         "var paragraph,image;"
+         "var document={body:{},querySelectorAll:function(s){"
+         "  return s==='img'?[image]:s==='p'?[paragraph]:[]"
+         "}};"];
+    NSArray *cases = @[@"image=element('IMG');paragraph=element('P',[text('before '),image]);",
+                       @"image=element('IMG');paragraph=element('P',[text(' '),image,text('\\n')]);",
+                       @"image=element('IMG');paragraph=element('P',[text('before '),element('A',[image])]);",
+                       @"image=element('IMG');paragraph=element('P',[element('A',[image])]);"];
+    NSArray *expected = @[@[@7], @[@0], @[@7], @[@0]];
+    for (NSUInteger i = 0; i < cases.count; i++) {
+        [context evaluateScript:cases[i]];
+        NSArray *kinds = [[[context evaluateScript:script] valueForProperty:@"kinds"] toArray];
+        XCTAssertNil(context.exception);
+        XCTAssertEqualObjects(kinds, expected[i]);
+    }
 }
 
 @end

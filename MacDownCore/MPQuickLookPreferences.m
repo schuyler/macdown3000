@@ -21,6 +21,7 @@ static NSString * const kMPExtensionFencedCodeKey = @"extensionFencedCode";
 static NSString * const kMPExtensionAutolinkKey = @"extensionAutolink";
 static NSString * const kMPExtensionStrikethroughKey = @"extensionStrikethough"; // Note: typo matches original
 static NSString * const kMPHtmlTaskListKey = @"htmlTaskList";
+static NSString * const kMPHtmlHideHorizontalRulesKey = @"htmlHideHorizontalRules";
 
 // Default values
 static NSString * const kMPDefaultStyleName = @"GitHub2";
@@ -125,6 +126,12 @@ static NSString * const kMPDefaultHighlightingThemeName = @"tomorrow";
                          defaultValue:YES];
 }
 
+- (BOOL)hideHorizontalRules
+{
+    return [self boolPreferenceForKey:kMPHtmlHideHorizontalRulesKey
+                         defaultValue:NO];
+}
+
 - (int)extensionFlags
 {
     int flags = 0;
@@ -141,6 +148,10 @@ static NSString * const kMPDefaultHighlightingThemeName = @"tomorrow";
     if ([self extensionStrikethrough]) {
         flags |= HOEDOWN_EXT_STRIKETHROUGH;
     }
+
+    // An ATX heading needs a space after its hashes, so "#198" and
+    // "#hashtag" stay text instead of becoming headings.
+    flags |= HOEDOWN_EXT_SPACE_HEADERS;
 
     return flags;
 }
