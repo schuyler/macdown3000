@@ -562,8 +562,7 @@
 // <br> or <span> stands out from body text in the editor.
 - (void)testAllBundledThemesDefineHTMLForegroundColor
 {
-    // The app bundle's themes, not the copies in Application Support,
-    // which are never refreshed once copied.
+    // The themes bundled with the app, which MacDown reads directly.
     NSArray *themePaths = [[NSBundle mainBundle]
         pathsForResourcesOfType:kMPThemeFileExtension
                     inDirectory:kMPThemesDirectoryName];
@@ -590,8 +589,7 @@
 // <div>...</div> block) so it is visually distinct in the editor.
 - (void)testAllBundledThemesDefineHTMLBlockForegroundColor
 {
-    // The app bundle's themes, not the copies in Application Support,
-    // which are never refreshed once copied.
+    // The themes bundled with the app, which MacDown reads directly.
     NSArray *themePaths = [[NSBundle mainBundle]
         pathsForResourcesOfType:kMPThemeFileExtension
                     inDirectory:kMPThemesDirectoryName];

@@ -152,8 +152,8 @@ NS_INLINE NSString *MPPrismDefaultThemeName()
     self.stylesheetSelect.enabled = NO;
     [self.stylesheetSelect removeAllItems];
 
-    NSArray *itemTitles = MPListStylesheetsInPaths(
-        MPDataDirectory(nil), [NSBundle mainBundle].resourcePath);
+    NSArray *itemTitles = MPListDataFilesInPaths(
+        kMPStylesDirectoryName, kMPStyleFileExtension, MPDataDirectory(nil), [NSBundle mainBundle].resourcePath);
     itemTitles = [itemTitles sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
 
     [self.stylesheetSelect addItemWithTitle:@""];
