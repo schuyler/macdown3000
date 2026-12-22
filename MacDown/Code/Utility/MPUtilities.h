@@ -51,6 +51,14 @@ NSString     *MPContentHashOfFileAtPath(NSString *path);
 NSDictionary *MPKnownStockStyleHashesByName(void);
 NSUInteger    MPPruneStockStylesheetsInDirectory(NSString *stylesDir, NSDictionary *stockHashesByName);
 
+NSString     *MPDataFilePathForNameInPaths(NSString *name, NSString *dirName, NSString *ext,
+                                           NSString *userDataRoot, NSString *bundleResourceRoot);
+NSArray      *MPListDataFilesInPaths(NSString *dirName, NSString *ext,
+                                     NSString *userDataRoot, NSString *bundleResourceRoot);
+NSUInteger    MPPruneStockFilesInDirectory(NSString *dir,
+                                           NSDictionary<NSString *, NSSet<NSString *> *> *stockHashesByName);
+NSDictionary *MPKnownStockThemeHashesByName(void);
+
 NSDictionary *MPGetDataMap(NSString *name);
 
 id MPGetObjectFromJavaScript(NSString *code, NSString *variableName);

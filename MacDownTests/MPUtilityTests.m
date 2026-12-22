@@ -565,27 +565,27 @@
                 @"Hashing a nonexistent path should return nil");
 }
 
-#pragma mark - MPPruneStockStylesheetsInDirectory Tests
+#pragma mark - MPPruneStockFilesInDirectory Tests
 
-- (void)testPruneStockStylesheetsDeletesFileMatchingNameAndHash
+- (void)testPruneStockFilesDeletesFileMatchingNameAndHash
 {
     NSString *stylesDir = [self.tempDir stringByAppendingPathComponent:@"Styles"];
     [[NSFileManager defaultManager] createDirectoryAtPath:stylesDir
         withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *stockFile = [stylesDir stringByAppendingPathComponent:@"Stock.css"];
+    NSString *stockFile = [stylesDir stringByAppendingPathComponent:@"Stock.style"];
     [@"/* stock content */" writeToFile:stockFile atomically:YES
                               encoding:NSUTF8StringEncoding error:nil];
     NSDictionary *hashesByName = @{
-        @"Stock.css": [NSSet setWithObject:MPContentHashOfFileAtPath(stockFile)],
+        @"Stock.style": [NSSet setWithObject:MPContentHashOfFileAtPath(stockFile)],
     };
 
-    NSUInteger deleted = MPPruneStockStylesheetsInDirectory(stylesDir, hashesByName);
+    NSUInteger deleted = MPPruneStockFilesInDirectory(stylesDir, hashesByName);
     XCTAssertEqual(deleted, 1UL, @"Should report one deleted stylesheet");
     XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:stockFile],
                    @"Matching stock file should be deleted");
 }
 
-- (void)testPruneStockStylesheetsKeepsFileWhenContentDoesNotMatch
+- (void)testPruneStockFilesKeepsFileWhenContentDoesNotMatch
 {
     NSString *stylesDir = [self.tempDir stringByAppendingPathComponent:@"Styles"];
     [[NSFileManager defaultManager] createDirectoryAtPath:stylesDir
@@ -599,14 +599,14 @@
             @"0000000000000000000000000000000000000000000000000000000000000000"],
     };
 
-    NSUInteger deleted = MPPruneStockStylesheetsInDirectory(stylesDir, hashesByName);
+    NSUInteger deleted = MPPruneStockFilesInDirectory(stylesDir, hashesByName);
     XCTAssertEqual(deleted, 0UL,
                    @"A non-matching file should not be counted as deleted");
     XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:customFile],
                   @"Non-matching custom file should survive pruning");
 }
 
-- (void)testPruneStockStylesheetsDoesNotDeleteHashMatchUnderDifferentFilename
+- (void)testPruneStockFilesDoesNotDeleteHashMatchUnderDifferentFilename
 {
     // Regression test for the bug this API shape fixes: a user file whose
     // content happens to be byte-identical to a historical stock style
@@ -623,7 +623,7 @@
         @"GitHub.css": [NSSet setWithObject:MPContentHashOfFileAtPath(userFile)],
     };
 
-    NSUInteger deleted = MPPruneStockStylesheetsInDirectory(stylesDir, hashesByName);
+    NSUInteger deleted = MPPruneStockFilesInDirectory(stylesDir, hashesByName);
     XCTAssertEqual(deleted, 0UL,
                    @"A content-hash match under an unrelated filename must not "
                    @"cause deletion");
@@ -632,7 +632,7 @@
                   @"a different filename");
 }
 
-- (void)testPruneStockStylesheetsOnAbsentDirectoryReturnsZero
+- (void)testPruneStockFilesOnAbsentDirectoryReturnsZero
 {
     NSString *missingDir = [self.tempDir stringByAppendingPathComponent:@"NoSuchStyles"];
     NSDictionary *hashesByName = @{
@@ -640,7 +640,7 @@
             @"1111111111111111111111111111111111111111111111111111111111111111"],
     };
 
-    NSUInteger deleted = MPPruneStockStylesheetsInDirectory(missingDir, hashesByName);
+    NSUInteger deleted = MPPruneStockFilesInDirectory(missingDir, hashesByName);
     XCTAssertEqual(deleted, 0UL,
                    @"An absent directory should report zero deletions");
 }
@@ -667,6 +667,98 @@
     XCTAssertEqual(total, 48UL,
                    @"Expected 48 known stock stylesheet hashes across all "
                    @"filenames, got %lu", (unsigned long)total);
+}
+
+#pragma mark - Theme resolution, listing and stock table (#777)
+
+- (void)writeText:(NSString *)text toThemeFile:(NSString *)name underRoot:(NSString *)root
+{
+    NSString *dir = [self.tempDir stringByAppendingPathComponent:
+        [root stringByAppendingPathComponent:kMPThemesDirectoryName]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+}
+
+- (void)testDataFilePathFallsBackToBundleForThemes
+{
+    [self writeText:@"bundle" toThemeFile:@"BundleOnly.style" underRoot:@"bundle"];
+    NSString *userRoot = [self.tempDir stringByAppendingPathComponent:@"user"];
+    NSString *bundleRoot = [self.tempDir stringByAppendingPathComponent:@"bundle"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:userRoot
+        withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *expected = [NSString pathWithComponents:@[
+        bundleRoot, kMPThemesDirectoryName, @"BundleOnly.style"]];
+    XCTAssertEqualObjects(
+        MPDataFilePathForNameInPaths(@"BundleOnly", kMPThemesDirectoryName,
+                                     kMPThemeFileExtension, userRoot, bundleRoot),
+        expected, @"A theme absent from the user Themes/ should resolve to the bundle");
+}
+
+- (void)testDataFilePathUserShadowsBundleForThemes
+{
+    [self writeText:@"user" toThemeFile:@"X.style" underRoot:@"user"];
+    [self writeText:@"bundle" toThemeFile:@"X.style" underRoot:@"bundle"];
+    NSString *userRoot = [self.tempDir stringByAppendingPathComponent:@"user"];
+    NSString *bundleRoot = [self.tempDir stringByAppendingPathComponent:@"bundle"];
+
+    NSString *expected = [NSString pathWithComponents:@[
+        userRoot, kMPThemesDirectoryName, @"X.style"]];
+    XCTAssertEqualObjects(
+        MPDataFilePathForNameInPaths(@"X", kMPThemesDirectoryName,
+                                     kMPThemeFileExtension, userRoot, bundleRoot),
+        expected, @"A user theme should shadow the same-named bundle theme");
+}
+
+- (void)testListDataFilesUnionsUserAndBundleThemes
+{
+    for (NSString *n in @[@"Both.style", @"BundleOnly.style"])
+        [self writeText:@"bundle" toThemeFile:n underRoot:@"bundle"];
+    for (NSString *n in @[@"Both.style", @"MyTheme.style"])
+        [self writeText:@"user" toThemeFile:n underRoot:@"user"];
+    [self writeText:@"x" toThemeFile:@"COMMUNITY-THEMES-LICENSE.txt" underRoot:@"bundle"];
+    NSString *userRoot = [self.tempDir stringByAppendingPathComponent:@"user"];
+    NSString *bundleRoot = [self.tempDir stringByAppendingPathComponent:@"bundle"];
+
+    NSArray *result = MPListDataFilesInPaths(kMPThemesDirectoryName,
+                                             kMPThemeFileExtension, userRoot, bundleRoot);
+    XCTAssertEqualObjects(result, (@[@"Both", @"BundleOnly", @"MyTheme"]),
+        @"Should list the union once each, extension stripped, ignoring "
+        @"non-.style files, got: %@", result);
+}
+
+- (void)testKnownStockThemeNamesAllExistInBundle
+{
+    NSDictionary *hashesByName = MPKnownStockThemeHashesByName();
+    XCTAssertEqual(hashesByName.count, 36UL,
+                   @"Expected 36 stock theme filenames, got %lu",
+                   (unsigned long)hashesByName.count);
+    NSString *bundleThemes = [[NSBundle mainBundle].resourcePath
+        stringByAppendingPathComponent:kMPThemesDirectoryName];
+    for (NSString *fileName in hashesByName)
+        XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:
+                          [bundleThemes stringByAppendingPathComponent:fileName]],
+                      @"Pruned name %@ has no bundle fallback", fileName);
+}
+
+- (void)testKnownStockThemeHashesStructureAndFormat
+{
+    NSDictionary *hashesByName = MPKnownStockThemeHashesByName();
+    NSPredicate *hexPredicate = [NSPredicate predicateWithFormat:
+        @"SELF MATCHES %@", @"^[0-9a-f]{64}$"];
+    NSUInteger total = 0;
+    for (NSString *fileName in hashesByName)
+    {
+        NSSet *hashes = hashesByName[fileName];
+        total += hashes.count;
+        for (NSString *hash in hashes)
+            XCTAssertTrue([hexPredicate evaluateWithObject:hash],
+                          @"Hash should be 64 lowercase hex characters, got: %@", hash);
+    }
+    XCTAssertEqual(total, 51UL,
+                   @"Expected 51 known stock theme hashes, got %lu", (unsigned long)total);
 }
 
 - (void)testListHighlightingThemesSortedAlphabetically

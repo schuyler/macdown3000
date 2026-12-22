@@ -565,3 +565,26 @@ NSUInteger MPPruneStockStylesheetsInDirectory(
     }
     return count;
 }
+
+NSString *MPDataFilePathForNameInPaths(NSString *name, NSString *dirName, NSString *ext,
+                                       NSString *userDataRoot, NSString *bundleResourceRoot)
+{
+    return nil;
+}
+
+NSArray *MPListDataFilesInPaths(NSString *dirName, NSString *ext,
+                                NSString *userDataRoot, NSString *bundleResourceRoot)
+{
+    return nil;
+}
+
+NSUInteger MPPruneStockFilesInDirectory(
+    NSString *dir, NSDictionary<NSString *, NSSet<NSString *> *> *stockHashesByName)
+{
+    return MPPruneStockStylesheetsInDirectory(dir, stockHashesByName);
+}
+
+NSDictionary *MPKnownStockThemeHashesByName(void)
+{
+    return nil;
+}
