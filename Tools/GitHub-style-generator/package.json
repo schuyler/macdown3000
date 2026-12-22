@@ -9,7 +9,7 @@
   "author": "Franklin Yu",
   "license": "MIT",
   "dependencies": {
-    "@primer/css": "^22.3.4",
+    "@primer/css": "^22.3.5",
     "@primer/primitives": "^11.10.1",
     "sass": "^1.109.0"
   }
