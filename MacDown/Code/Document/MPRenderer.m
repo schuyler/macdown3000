@@ -244,33 +244,55 @@ NS_INLINE NSArray<NSValue *> *MPFencedCodeRanges(
 
 // regex's replacements with template, except matches whose group 2 starts
 // inside one of ranges. Group 2 must be the line the replacement changes.
+// ranges must be ascending and disjoint.
 NS_INLINE NSString *MPReplaceMatchesOutsideRanges(
     NSString *text, NSRegularExpression *regex, NSString *template,
     NSArray<NSValue *> *ranges)
 {
-    NSMutableString *result = [text mutableCopy];
+    NSMutableString *result = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger copied = 0, next = 0, count = ranges.count;
     NSArray *matches = [regex matchesInString:text options:0
                                         range:NSMakeRange(0, text.length)];
-    for (NSTextCheckingResult *match in [matches reverseObjectEnumerator])
+    for (NSTextCheckingResult *match in matches)
     {
         NSUInteger location = [match rangeAtIndex:2].location;
-        BOOL inside = NO;
-        for (NSValue *range in ranges)
-        {
-            if (NSLocationInRange(location, range.rangeValue))
-            {
-                inside = YES;
-                break;
-            }
-        }
-        if (inside)
+        while (next < count && NSMaxRange(ranges[next].rangeValue) <= location)
+            next++;
+        if (next < count && NSLocationInRange(location, ranges[next].rangeValue))
             continue;
-        NSString *replacement = [regex replacementStringForResult:match
-                                                         inString:text
-                                                           offset:0
-                                                         template:template];
-        [result replaceCharactersInRange:match.range withString:replacement];
+        [result appendString:[text substringWithRange:
+            NSMakeRange(copied, match.range.location - copied)]];
+        [result appendString:[regex replacementStringForResult:match
+                                                      inString:text
+                                                        offset:0
+                                                      template:template]];
+        copied = NSMaxRange(match.range);
     }
+    [result appendString:[text substringFromIndex:copied]];
+    return result;
+}
+
+// text with regex's replacements by template applied to each of ranges, each
+// range matched on its own. ranges must be ascending and disjoint.
+NS_INLINE NSString *MPReplaceMatchesInRanges(
+    NSString *text, NSRegularExpression *regex, NSString *template,
+    NSArray<NSValue *> *ranges)
+{
+    NSMutableString *result = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger copied = 0;
+    for (NSValue *value in ranges)
+    {
+        NSRange range = value.rangeValue;
+        NSString *part = [text substringWithRange:range];
+        [result appendString:[text substringWithRange:
+            NSMakeRange(copied, range.location - copied)]];
+        [result appendString:[regex
+            stringByReplacingMatchesInString:part options:0
+                                       range:NSMakeRange(0, part.length)
+                                withTemplate:template]];
+        copied = NSMaxRange(range);
+    }
+    [result appendString:[text substringFromIndex:copied]];
     return result;
 }
 
@@ -414,18 +436,9 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
     // Issue #37: Break reference link pattern inside fenced code blocks.
     // Hoedown's is_ref() matches [id]: patterns before code blocks are parsed.
     // Insert zero-width space between ] and : on the lines it could match.
-    NSMutableString *mut = [result mutableCopy];
-    NSArray *codeRanges = MPFencedCodeRanges(result, flags, fenceRegex);
-    for (NSValue *value in [codeRanges reverseObjectEnumerator])
-    {
-        NSRange range = value.rangeValue;
-        NSString *code = [mut substringWithRange:range];
-        code = [codeReferenceRegex
-            stringByReplacingMatchesInString:code options:0
-                                       range:NSMakeRange(0, code.length)
-                                withTemplate:@"$1\u200B:"];
-        [mut replaceCharactersInRange:range withString:code];
-    }
+    NSMutableString *mut = [MPReplaceMatchesInRanges(
+        result, codeReferenceRegex, @"$1\u200B:",
+        MPFencedCodeRanges(result, flags, fenceRegex)) mutableCopy];
     NSArray *blocks = [blockRegex matchesInString:mut options:0
                                             range:NSMakeRange(0, mut.length)];
     for (NSTextCheckingResult *match in [blocks reverseObjectEnumerator]) {
