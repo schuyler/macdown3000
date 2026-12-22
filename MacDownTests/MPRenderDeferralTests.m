@@ -27,6 +27,7 @@
 - (void)performAfterRender:(void (^)(void))handler;
 - (void)invalidateStyleCaches;
 - (void)webView:(WebView *)sender didFinishLoadForFrame:(WebFrame *)frame;
+- (void)webView:(WebView *)sender didCommitLoadForFrame:(WebFrame *)frame;
 - (NSURLRequest *)webView:(WebView *)sender resource:(id)identifier
           willSendRequest:(NSURLRequest *)request
          redirectResponse:(NSURLResponse *)redirectResponse
@@ -45,9 +46,17 @@
 // Keeps the preview off the network. The page's MathJax script comes from the
 // app bundle, and MathJax then asks its CDN for everything else; those
 // requests are sent to a file that does not exist. With mathJaxMissing set the
-// bundled script is refused as well, so the page has no MathJax object.
+// bundled script is refused as well, so the page has no MathJax object. With
+// holdMathJaxConfig set, the request for MathJax's combined configuration goes
+// to a URL that MPHeldScriptProtocol holds, which keeps the page's MathJax
+// startup from finishing. WebKit reports each subframe commit to the document;
+// the document counts them, and notes whether the page's MathJaxListener is
+// the same object before and after the document handles one.
 @interface MPRenderDeferralTestDocument : MPDocument
 @property BOOL mathJaxMissing;
+@property BOOL holdMathJaxConfig;
+@property NSInteger subframeCommitCount;
+@property BOOL subframeCommitReplacedListener;
 @end
 
 @implementation MPRenderDeferralTestDocument
@@ -61,6 +70,13 @@
              willSendRequest:request redirectResponse:redirectResponse
               fromDataSource:dataSource];
     NSURL *url = request.URL;
+    if (self.holdMathJaxConfig &&
+        [url.lastPathComponent
+            isEqualToString:@"TeX-AMS-MML_HTMLorMML.js"])
+    {
+        return [NSURLRequest requestWithURL:
+            [NSURL URLWithString:@"file:///mp-hold/mathjax-config.js"]];
+    }
     BOOL isMathJax = [url.lastPathComponent isEqualToString:@"MathJax.js"];
     if ([url.scheme hasPrefix:@"http"] || (self.mathJaxMissing && isMathJax))
     {
@@ -69,6 +85,19 @@
         return [NSURLRequest requestWithURL:missing];
     }
     return request;
+}
+
+- (void)webView:(WebView *)sender didCommitLoadForFrame:(WebFrame *)frame
+{
+    id listenerBefore = [sender.windowScriptObject
+        evaluateWebScript:@"window.MathJaxListener"];
+    [super webView:sender didCommitLoadForFrame:frame];
+    if (frame == sender.mainFrame)
+        return;
+    id listenerAfter = [sender.windowScriptObject
+        evaluateWebScript:@"window.MathJaxListener"];
+    self.subframeCommitReplacedListener = (listenerBefore != listenerAfter);
+    self.subframeCommitCount++;
 }
 
 @end
@@ -109,6 +138,88 @@
 
 - (void)stopLoading
 {
+}
+
+@end
+
+
+#pragma mark - Held Script Protocol
+
+// Answers requests for file:///mp-hold/mathjax-config.js with nothing until
+// +releaseHeldRequest, which fails the request the way the missing file does.
+// WebKit expects the client callbacks on the thread that started the load.
+@interface MPHeldScriptProtocol : NSURLProtocol
++ (void)resetHold;
++ (void)releaseHeldRequest;
+@end
+
+static MPHeldScriptProtocol *MPHeldRequest;
+static NSThread *MPHeldRequestThread;
+static BOOL MPHeldRequestReleased;
+
+@implementation MPHeldScriptProtocol
+
++ (void)resetHold
+{
+    @synchronized(self) {
+        MPHeldRequest = nil;
+        MPHeldRequestThread = nil;
+        MPHeldRequestReleased = NO;
+    }
+}
+
++ (void)releaseHeldRequest
+{
+    MPHeldScriptProtocol *held;
+    NSThread *thread;
+    @synchronized(self) {
+        MPHeldRequestReleased = YES;
+        held = MPHeldRequest;
+        thread = MPHeldRequestThread;
+    }
+    if (held)
+        [held performSelector:@selector(failLoading) onThread:thread
+                   withObject:nil waitUntilDone:NO];
+}
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request
+{
+    return [request.URL.path isEqualToString:@"/mp-hold/mathjax-config.js"];
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request
+{
+    return request;
+}
+
+- (void)failLoading
+{
+    [self.client URLProtocol:self didFailWithError:
+        [NSError errorWithDomain:NSURLErrorDomain
+                            code:NSURLErrorFileDoesNotExist userInfo:nil]];
+}
+
+- (void)startLoading
+{
+    BOOL released;
+    @synchronized([MPHeldScriptProtocol class]) {
+        released = MPHeldRequestReleased;
+        if (!released)
+        {
+            MPHeldRequest = self;
+            MPHeldRequestThread = [NSThread currentThread];
+        }
+    }
+    if (released)
+        [self failLoading];
+}
+
+- (void)stopLoading
+{
+    @synchronized([MPHeldScriptProtocol class]) {
+        if (MPHeldRequest == self)
+            MPHeldRequest = nil;
+    }
 }
 
 @end
@@ -823,6 +934,209 @@
     });
     XCTAssertTrue(shown, @"the preview must show typing while a full reload "
                          @"is held up by a slow image (#765)");
+}
+
+#pragma mark - A Render Before MathJax Finishes A Full Load (#771)
+
+- (BOOL)mathJaxEndPosted
+{
+    return [[self previewStringFromScript:
+        @"String(!!(window.MathJax && MathJax.Hub && MathJax.Hub.Startup"
+        @" && MathJax.Hub.Startup.signal"
+        @" && MathJax.Hub.Startup.signal.posted.indexOf('End') >= 0))"]
+        isEqualToString:@"true"];
+}
+
+- (BOOL)previewBodyShows:(NSString *)text
+{
+    NSString *script = [NSString stringWithFormat:
+        @"String(!!document.body && document.body.innerHTML.indexOf('%@')>=0)",
+        text];
+    return [[self previewStringFromScript:script] isEqualToString:@"true"];
+}
+
+- (NSWindow *)previewWindow
+{
+    return self.document.windowControllers.firstObject.window;
+}
+
+/// Loads a MathJax-on window showing `text`, and arranges for the document to
+/// be closed and the hold released afterwards.
+- (MPRenderDeferralTestDocument *)loadMathJaxWindowShowing:(NSString *)text
+{
+    [MPPreferences sharedInstance].htmlMathJax = YES;
+    [MPHeldScriptProtocol resetHold];
+    [NSURLProtocol registerClass:[MPHeldScriptProtocol class]];
+    [self addTeardownBlock:^{
+        [MPHeldScriptProtocol releaseHeldRequest];
+        [NSURLProtocol unregisterClass:[MPHeldScriptProtocol class]];
+        [self.document.preview stopLoading:nil];
+        [self.document close];
+    }];
+    if (![self loadWindowShowing:text mathJaxMissing:NO])
+        return nil;
+    XCTAssertEqualObjects(
+        [self previewStringFromScript:@"String(!!window.MathJax)"], @"true",
+        @"the page should have loaded the bundled MathJax");
+    XCTAssertFalse([self previewWindow].isFlushWindowDisabled,
+                   @"a finished load should leave window flushing enabled");
+    return (MPRenderDeferralTestDocument *)self.document;
+}
+
+/// Starts a full load showing `text` whose MathJax startup is held, and waits
+/// until the load has committed and its body shows, with "End" not posted.
+- (BOOL)startHeldFullLoadShowing:(NSString *)text
+{
+    MPRenderDeferralTestDocument *document =
+        (MPRenderDeferralTestDocument *)self.document;
+    document.holdMathJaxConfig = YES;
+    [document invalidateStyleCaches];
+    document.editor.string = text;
+    [document render:nil];
+    return MPRunLoopUntil(10.0, ^BOOL{
+        return [self previewWindow].isFlushWindowDisabled
+            && [self previewBodyShows:@"second"]
+            && ![self mathJaxEndPosted];
+    });
+}
+
+/// Renders `text` in place while the full load is held, and waits until the
+/// body shows `shown` on the same page.
+- (void)renderInPlaceShowing:(NSString *)text waitingFor:(NSString *)shown
+{
+    [self previewStringFromScript:@"window.__renderDeferralPage = 'kept'"];
+    self.document.editor.string = text;
+    [self.document render:nil];
+    BOOL replaced = MPRunLoopUntil(10.0, ^BOOL{
+        return [self previewBodyShows:shown];
+    });
+    XCTAssertTrue(replaced, @"the render should show the new text");
+    XCTAssertEqualObjects(
+        [self previewStringFromScript:@"String(window.__renderDeferralPage)"],
+        @"kept", @"the render should replace the body in place");
+    XCTAssertFalse([self mathJaxEndPosted],
+                   @"the render should land before MathJax has finished");
+}
+
+/// Releases the held MathJax configuration and waits for MathJax to post
+/// "End" and to run everything the in-place render queued behind it.
+- (void)releaseHeldMathJaxAndWait
+{
+    [self previewStringFromScript:
+        @"MathJax.Hub.Queue(function(){window.__queueDone = 'yes'})"];
+    [MPHeldScriptProtocol releaseHeldRequest];
+    BOOL done = MPRunLoopUntil(10.0, ^BOOL{
+        return [self mathJaxEndPosted]
+            && [[self previewStringFromScript:
+                    @"String(window.__queueDone)"] isEqualToString:@"yes"];
+    });
+    XCTAssertTrue(done, @"MathJax should finish once its configuration is "
+                        @"released");
+    [self drainMainQueue];
+}
+
+/**
+ * A render that replaces the body in place before MathJax posts "End" for a
+ * full load must not cost that load its completion: window flushing is
+ * re-enabled once MathJax finishes (#771).
+ */
+- (void)testRenderBeforeMathJaxEndKeepsTheFullLoadsCompletion
+{
+    XCTSkipUnless([self loadMathJaxWindowShowing:@"first"],
+                  @"no document window can be loaded here");
+
+    XCTAssertTrue([self startHeldFullLoadShowing:@"second"],
+                  @"the full load should commit and show its text with "
+                  @"MathJax still starting up");
+    XCTAssertTrue([self previewWindow].isFlushWindowDisabled,
+                  @"a committed load that has not finished disables "
+                  @"window flushing");
+
+    [self renderInPlaceShowing:@"third" waitingFor:@"third"];
+    [self releaseHeldMathJaxAndWait];
+
+    XCTAssertFalse([self previewWindow].isFlushWindowDisabled,
+                   @"the full load's completion should have re-enabled "
+                   @"window flushing when MathJax finished");
+}
+
+/**
+ * With scroll sync off, the same render must not leave the preview where the
+ * still-loading page was: the load's restored scroll position wins (#771).
+ */
+- (void)testRenderBeforeMathJaxEndLeavesThePreviewAtTheRestoredScrollPosition
+{
+    NSMutableString *filler = [NSMutableString string];
+    for (NSInteger i = 0; i < 300; i++)
+        [filler appendFormat:@"\n\nparagraph %ld", (long)i];
+    MPPreferences *preferences = [MPPreferences sharedInstance];
+    BOOL originalSync = preferences.editorSyncScrolling;
+    preferences.editorSyncScrolling = NO;
+    [self addTeardownBlock:^{
+        preferences.editorSyncScrolling = originalSync;
+    }];
+    XCTSkipUnless([self loadMathJaxWindowShowing:@"first"],
+                  @"no document window can be loaded here");
+    self.document.editor.string = [@"longfirst" stringByAppendingString:filler];
+    [self.document render:nil];
+    XCTAssertTrue([self waitForPreviewShowing:@"longfirst"],
+                  @"the long document should show");
+    WebView *preview = self.document.preview;
+    NSClipView *clip = preview.enclosingScrollView.contentView;
+    const CGFloat restored = 400;
+    NSString *scrollScript =
+        [NSString stringWithFormat:@"window.scrollTo(0, %g)", restored];
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{
+        [self previewStringFromScript:scrollScript];
+        return NSMinY(clip.bounds) == restored;
+    }), @"the preview should scroll to the known position");
+
+    XCTAssertTrue([self startHeldFullLoadShowing:
+                      [@"second" stringByAppendingString:filler]],
+                  @"the full load should commit and show its text with "
+                  @"MathJax still starting up");
+    CGFloat measured = NSMinY(clip.bounds);
+    XCTAssertNotEqual(measured, restored,
+                      @"the still-loading page should be somewhere other "
+                      @"than the restored position, or this test proves "
+                      @"nothing");
+
+    [self renderInPlaceShowing:[@"third" stringByAppendingString:filler]
+                    waitingFor:@"third"];
+    [self releaseHeldMathJaxAndWait];
+
+    NSString *expectedY = [NSString stringWithFormat:@"%g", restored];
+    XCTAssertEqualObjects(
+        [self previewStringFromScript:@"String(window.scrollY)"], expectedY,
+        @"the preview should end at the position the full load restored, "
+        @"not the in-place render's measured position");
+}
+
+/**
+ * A subframe that commits in the preview is not a new page load: it leaves
+ * window flushing and the page's MathJaxListener alone (#771).
+ */
+- (void)testSubframeCommitLeavesFlushingAndMathJaxListenerAlone
+{
+    XCTSkipUnless([self loadMathJaxWindowShowing:@"first"],
+                  @"no document window can be loaded here");
+    MPRenderDeferralTestDocument *document =
+        (MPRenderDeferralTestDocument *)self.document;
+
+    document.editor.string = @"second\n\n<iframe src=\"about:blank\"></iframe>";
+    [document render:nil];
+    BOOL committed = MPRunLoopUntil(10.0, ^BOOL{
+        return document.subframeCommitCount > 0;
+    });
+    XCTAssertTrue(committed, @"the iframe should commit a subframe load");
+    [self drainMainQueue];
+
+    XCTAssertFalse([self previewWindow].isFlushWindowDisabled,
+                   @"a subframe commit should leave window flushing "
+                   @"enabled");
+    XCTAssertFalse(document.subframeCommitReplacedListener,
+                   @"a subframe commit should leave window.MathJaxListener "
+                   @"alone");
 }
 
 @end
