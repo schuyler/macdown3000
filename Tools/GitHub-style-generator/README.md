@@ -1,6 +1,6 @@
 # GitHub Style Generator
 
-This tool generates the GitHub-2020 style from GitHub's official Primer packages. npm 5 or above is required (to make use of `package-lock.json`). To update the style, run:
+This tool generates the GitHub-2020 style from GitHub's official Primer packages. App builds use the committed `MacDown/Resources/Styles/GitHub-2020.css` and never run this tool, so commit the regenerated file. npm 5 or above is required (to make use of `package-lock.json`). To update the style, run:
 
 ```bash
 npm install

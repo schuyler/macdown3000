@@ -1,0 +1,91 @@
+{
+  "source": "https://github.com/mfeilen/macdown3000-themes",
+  "commit": "20a444e37182cf75e3f021ac5811ce7ceec59049",
+  "prismSourceCommit": "447479f",
+  "palettes": [
+    {
+      "name": "Dracula",
+      "highlightingName": "Dracula",
+      "prismFile": "prism-dracula.css"
+    },
+    {
+      "name": "Gruvbox Dark",
+      "highlightingName": "Gruvbox-Dark",
+      "prismFile": "prism-gruvbox-dark.css"
+    },
+    {
+      "name": "Gruvbox Light",
+      "highlightingName": "Gruvbox-Light",
+      "prismFile": "prism-gruvbox-light.css"
+    },
+    {
+      "name": "Night Owl",
+      "highlightingName": "Night-Owl",
+      "prismFile": "prism-night-owl.css"
+    },
+    {
+      "name": "Nord",
+      "highlightingName": "Nord",
+      "prismFile": "prism-nord.css"
+    },
+    {
+      "name": "One Dark",
+      "highlightingName": "One-Dark",
+      "prismFile": "prism-one-dark.css"
+    },
+    {
+      "name": "One Light",
+      "highlightingName": "One-Light",
+      "prismFile": "prism-one-light.css"
+    },
+    {
+      "name": "VS Code Dark Plus",
+      "highlightingName": "Vsc-Dark-Plus",
+      "prismFile": "prism-vsc-dark-plus.css"
+    },
+    {
+      "name": "a11y Dark",
+      "highlightingName": "A11Y-Dark",
+      "prismFile": "prism-a11y-dark.css"
+    }
+  ],
+  "assets": {
+    "Themes/Dracula+.style": "8616add007a358c7a43ced0cc75d8628110ac4df276dbd0048234655c9d926f0",
+    "Themes/Dracula.style": "eec15ab73f706f871e035761039cee6b898404eedc10809712b46a79f00be563",
+    "Themes/Gruvbox Dark+.style": "c82ab67a6e720c87727997d5ff290ea1c6e70305bcb5d80b01e319a85d367108",
+    "Themes/Gruvbox Dark.style": "d2a2722d0288d28766987137025bd52d65057ce8cc07c1bd446a850219a11482",
+    "Themes/Gruvbox Light+.style": "96554d5f50de6ff6216dbe876b9479923b6008e40ef4dc880500bea9d4b874b6",
+    "Themes/Gruvbox Light.style": "9f364d9b5e96a15cad2d4fb5da8b6fdca1f28c2ff1af20f1b7d43b5852a6d943",
+    "Themes/Night Owl+.style": "067e454bbda7ccb9549634f09c9bbf630603fe35a584a78accf1886327798196",
+    "Themes/Night Owl.style": "9e512ee55ce8381e67535a6bf9d6cae8f7bf23c59139c1501f6cbb3393ed9fa5",
+    "Themes/Nord+.style": "032541b5e40497d9c785cc84f26aec8b7113d68ea03eb33cd2cff84a23871cf1",
+    "Themes/Nord.style": "14614c7b7dd1abe2bbd2ce558994629edeef87dffb72633620e254744d098027",
+    "Themes/One Dark+.style": "96614d94e791d221099f9af78f8871020d8397d081c49d2dbefc4bc446e612ae",
+    "Themes/One Dark.style": "52011c7bbb5d8a756c05df84732ef9ec6861bd88682527fdd0d1167d96b8d470",
+    "Themes/One Light+.style": "cb956f7a2126c5b7c37b9e154f1f14f5ff770b07b7be8c34ad55fa261189a858",
+    "Themes/One Light.style": "7bacaab134574d8041b32b4565eae2e24b7b5f98de721981bffc414cb8af677b",
+    "Themes/VS Code Dark Plus+.style": "de019e14224d2fce12706eac17ae7081abf2dff328ad490f90415bcc006dbe2d",
+    "Themes/VS Code Dark Plus.style": "780dc40ccaa0ff9f1b3893ada30c2005ff6bba998eb6c49e91e8ff983a6dccd4",
+    "Themes/a11y Dark+.style": "68938b1eb398c2d02cb3dd0dc7bedfbbaaad39c99e1ec8a676db21b0b9a109e3",
+    "Themes/a11y Dark.style": "be72bc8142ae251d7a8bc461d1a85d47bbbf42e10850f12ce38d225835c20aab",
+    "Styles/Dracula.css": "7cb8e1fca9e0281884549c9e3345cc3545acf21d71774a3ded4d365cc84b0683",
+    "Styles/Gruvbox Dark.css": "b3588c83e568c7218f828a370059695853c02e090a9a9ed7e072dc5e9a6c7609",
+    "Styles/Gruvbox Light.css": "f3894fa058817f8f1c33fb7ecc56b8d0e4d11b40a5f3618a36dd729503fa31c0",
+    "Styles/Night Owl.css": "9a6966513b1967211999520312a59edd24b07b6a0a2af5986f7c44d58fcc9fd9",
+    "Styles/Nord.css": "96d76f6b4a4ae581cd9d01dbc09f082d69879183fd268631b11bca6ff1e75691",
+    "Styles/One Dark.css": "5b8bf97659103b3ef7a35bc69252f083062f32aa06ee2aa1c3eb91079551c66d",
+    "Styles/One Light.css": "fa5d0bf7bcd9ef52682be38a8a8be844ef8d0a72222bcddcb9d2a62b357bae1e",
+    "Styles/VS Code Dark Plus.css": "4221e0b7aca7c52e8dd85a5a4ec3693b2e4933e323006d83fbc13687d60f63ff",
+    "Styles/a11y Dark.css": "93d472d9b81c7b1f77bab43e8aa873664ee174075a15eb9e16599b727dac5a4d",
+    "CommunityPrismThemes/prism-a11y-dark.css": "2c2b2c4dbe5d8cebfd2661ab2090597fd0ceb865c9aed2ecbdadd4a91c22b8be",
+    "CommunityPrismThemes/prism-dracula.css": "75bf49ff095fe5ab93c270a4c245b06f48b03ab1dd7523fd07ac511d66965e3b",
+    "CommunityPrismThemes/prism-gruvbox-dark.css": "25ab9b4f8eab5340246a6a131edf844af0437af3b13e24b230684c837f888b48",
+    "CommunityPrismThemes/prism-gruvbox-light.css": "fbed9a1774ef569d5867c1c438e12c0c18a51d19c1fc67ea1d2430247801a4a7",
+    "CommunityPrismThemes/prism-night-owl.css": "414643e18d59947d09dbb1eef6b18541c94a1fc6532e23c582e37ffd0f0f83e7",
+    "CommunityPrismThemes/prism-nord.css": "504083faf3f62c23a038d873ae4fd8324ee242ecff6b2c1c414c2fe32ed900a6",
+    "CommunityPrismThemes/prism-one-dark.css": "4c584f60117738068c44c682d93d5a4126e0086178e06bf5be45aecc8f536dff",
+    "CommunityPrismThemes/prism-one-light.css": "198a9224f539f3f3c7534a5dfee608245ca62126b23a28498fa17f40e8bfca07",
+    "CommunityPrismThemes/prism-vsc-dark-plus.css": "c68105c1a605d49907feca9f09e11fcbc2938725539f5e99724c0f4156cc7150"
+  },
+  "modifications": {}
+}

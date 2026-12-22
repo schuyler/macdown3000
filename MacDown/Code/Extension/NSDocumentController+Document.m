@@ -13,9 +13,9 @@
 - (__kindof NSDocument *)createNewEmptyDocumentForURL:(NSURL *)url
         display:(BOOL)display error:(NSError * __autoreleasing *)error
 {
-    [[NSFileManager defaultManager] createFileAtPath:[url path]
-                                            contents:[NSData data]
-                                          attributes:nil];
+    if (![[NSData data] writeToURL:url options:NSDataWritingWithoutOverwriting
+                            error:error])
+        return nil;
 
     NSDocument *doc = [self openUntitledDocumentAndDisplay:display
                                                      error:error];
