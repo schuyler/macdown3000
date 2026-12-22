@@ -1173,8 +1173,8 @@ static NSString * const kMPTestPrismAbsenceMarker = @"Prism.highlightAll";
  * correctly without requiring a blank line (CommonMark/GFM behavior).
  *
  * NOTE: The simple regex fix has known edge cases:
- * - Lists inside fenced code blocks may be incorrectly modified
- * - Lists inside indented code blocks may be incorrectly modified
+ * - Lists inside fenced code blocks are left as written only when the fences
+ *   are at the margin and pair cleanly
  * - Blockquotes may need special handling
  * These edge cases are intentionally not addressed for simplicity.
  */
@@ -1254,10 +1254,12 @@ static NSString * const kMPTestPrismAbsenceMarker = @"Prism.highlightAll";
 #pragma mark - Issue #37: Zero-Width Space in Fenced Code
 
 /**
- * The Issue #37 workaround puts a zero-width space between "]" and ": " on
+ * The Issue #37 workaround puts a zero-width space between "]" and ":" on
  * fenced code lines that Hoedown could take for a reference definition:
- * those that start, after at most three spaces, with "[id]: ". Other code
- * must be rendered as written.
+ * those that start, after at most three spaces, with "[id]:". In blocks
+ * whose fences sit at the margin and pair cleanly, any such line qualifies;
+ * elsewhere only "[id]: " (with a space) does. Other code must be rendered
+ * as written.
  */
 
 - (NSString *)fencedCodeHTMLForMarkdown:(NSString *)markdown
@@ -1302,6 +1304,212 @@ static NSString * const kMPTestPrismAbsenceMarker = @"Prism.highlightAll";
                       && [html containsString:@": string;"],
                   @"Line indented by three spaces should be rendered. "
                   @"Got: %@", html);
+}
+
+- (NSString *)htmlForMarkdown:(NSString *)markdown extensions:(int)extensions
+{
+    self.delegate.extensions = extensions;
+    self.dataSource.markdown = markdown;
+    [self.renderer parseMarkdown:markdown];
+    return [self.renderer currentHtml];
+}
+
+// The text of the <code> element is `code`.
+- (void)assertHTML:(NSString *)html hasCode:(NSString *)code
+{
+    NSString *expected = [NSString stringWithFormat:@">%@</code>", code];
+    XCTAssertTrue([html containsString:expected],
+                  @"Code should be %@. Got: %@", code, html);
+}
+
+#pragma mark - Issue #742: Reference-Like Lines Without a Space After the Colon
+
+- (void)testFencedCodeKeepsReferenceLineWithoutSpace
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:@"```ts\n[id]:x\n```\n"];
+    [self assertHTML:html hasCode:@"[id]\u200B:x"];
+}
+
+- (void)testFencedCodeKeepsReferenceLineWithTabAfterColon
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:@"```\n[id]:\tx\n```\n"];
+    [self assertHTML:html hasCode:@"[id]\u200B:  x"];
+}
+
+- (void)testFencedCodeKeepsReferenceLineWithColonAtEndOfLine
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"```ts\n[key: string]:\n  number;\n```\n"];
+    [self assertHTML:html hasCode:@"[key: string]\u200B:\n  number;"];
+}
+
+- (void)testFencedCodeKeepsFootnoteLineWithoutSpace
+{
+    NSString *html = [self htmlForMarkdown:@"```\n[^1]:text\n```\n"
+                                extensions:HOEDOWN_EXT_FENCED_CODE
+                                           | HOEDOWN_EXT_FOOTNOTES];
+    [self assertHTML:html hasCode:@"[^1]\u200B:text"];
+}
+
+- (void)testReferenceDefinitionWithoutSpaceStillWorksOutsideTrustedFence
+{
+    NSString *md = @"- Step\n\n  ```\n  make\n  ```\n\n"
+                   @"See [docs].\n\n[docs]:http://example.com\n\n```\nx\n```\n";
+    NSString *html = [self htmlForMarkdown:md
+                                extensions:HOEDOWN_EXT_FENCED_CODE
+                                           | HOEDOWN_EXT_FOOTNOTES];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"http://example.com\">docs</a>"],
+                  @"Reference should link. Got: %@", html);
+}
+
+#pragma mark - Issue #743: Footnote Reference Before a Link
+
+- (void)testLinkAfterFootnoteReference
+{
+    NSString *md = @"Text[^1] [link] here.\n\n[^1]: note\n"
+                   @"[link]: http://example.com\n";
+    NSString *html = [self htmlForMarkdown:md
+                                extensions:HOEDOWN_EXT_FOOTNOTES];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"http://example.com\">link</a> here."],
+                  @"Link should render. Got: %@", html);
+    XCTAssertFalse([html containsString:@"<a href=\"http://example.com\"></a>"],
+                   @"Link text should not be empty. Got: %@", html);
+    XCTAssertTrue([html containsString:@"id=\"fnref1\""],
+                  @"Footnote reference should render. Got: %@", html);
+}
+
+- (void)testLinkAfterBracketCaretWithFootnotesOff
+{
+    NSString *md = @"Text[^1] [link] here.\n\n[^1]: note\n"
+                   @"[link]: http://example.com\n";
+    NSString *html = [self htmlForMarkdown:md extensions:0];
+
+    XCTAssertTrue([html containsString:
+                      @"<a href=\"http://example.com\">link</a> here."],
+                  @"Link should render. Got: %@", html);
+}
+
+#pragma mark - Issue #699: Fenced Code Left as Written
+
+- (void)testFencedDiffKeepsListLikeLines
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"```diff\n context\n- removed\n+ added\n```\n"];
+    [self assertHTML:html hasCode:@" context\n- removed\n+ added"];
+}
+
+- (void)testFencedYAMLKeepsListLikeLines
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"```yaml\nitems:\n- a\n- b\n```\n"];
+    [self assertHTML:html hasCode:@"items:\n- a\n- b"];
+}
+
+- (void)testFencedCodeKeepsListLineAtStart
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:@"```\n- first\n```\n"];
+    [self assertHTML:html hasCode:@"- first"];
+}
+
+- (void)testFencedCodeKeepsTabAfterListMarker
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"```\nx\n-\ttab\n```\n"];
+    [self assertHTML:html hasCode:@"x\n-   tab"];
+}
+
+- (void)testFencedCodeKeepsOrderedListLine
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"```\nSteps\n1. one\n```\n"];
+    [self assertHTML:html hasCode:@"Steps\n1. one"];
+}
+
+- (void)testFencedCodeAfterTextKeepsNoTrailingBlankLine
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"First block:\n```javascript\nconst x = 42;\n```\nSecond block:\n"];
+    [self assertHTML:html hasCode:@"const x = 42;"];
+    XCTAssertTrue([html containsString:@"<p>Second block:</p>"],
+                  @"Text after the block should be a paragraph. Got: %@", html);
+}
+
+- (void)testTildeFenceKeepsInnerBacktickFences
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"~~~\ntext\n```js\ncode\n```\n~~~\n"];
+    [self assertHTML:html hasCode:@"text\n```js\ncode\n```"];
+}
+
+- (void)testLongFenceKeepsInnerFenceAndListLines
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"````\n```\n- a\n```\n````\nText\n- real\n"];
+    [self assertHTML:html hasCode:@"```\n- a\n```"];
+    XCTAssertTrue([html containsString:@"<li>real</li>"],
+                  @"List after the block should render. Got: %@", html);
+}
+
+- (void)testListWithFenceInListItemKeepsListFixes
+{
+    NSString *md = @"- ```sh\n  make\n  ```\n\nNext steps:\n- Install\n"
+                   @"- Run:\n\n  ```\n  ./run\n  ```\n";
+    NSString *html = [self fencedCodeHTMLForMarkdown:md];
+
+    XCTAssertTrue([html containsString:@"<p>Next steps:</p>"],
+                  @"List should be split from its paragraph. Got: %@", html);
+    XCTAssertTrue([html containsString:@"<li>Install</li>"],
+                  @"List should render. Got: %@", html);
+}
+
+- (void)testListsAroundFencedCodeKeepListFixes
+{
+    NSString *md = @"Text here:\n- Item 1\n- Item 2\n\n```\ncode\n```\n"
+                   @"My list:\n1. First\n2. Second\n";
+    NSString *html = [self fencedCodeHTMLForMarkdown:md];
+
+    XCTAssertTrue([html containsString:@"<li>Item 2</li>"],
+                  @"First list should render. Got: %@", html);
+    XCTAssertTrue([html containsString:@"<p>My list:</p>"],
+                  @"Second list should be split from its paragraph. Got: %@",
+                  html);
+    XCTAssertTrue([html containsString:@"<li>Second</li>"],
+                  @"Second list should render. Got: %@", html);
+    [self assertHTML:html hasCode:@"code"];
+}
+
+- (void)testMarginFenceClosingListItemFenceKeepsLaterListFixes
+{
+    NSString *md = @"- a\n\n  ```\n  code\n```\n\nSteps:\n- a\n- b\n\n"
+                   @"```diff\n- x\n```\n";
+    NSString *html = [self fencedCodeHTMLForMarkdown:md];
+
+    XCTAssertTrue([html containsString:@"<p>Steps:</p>"],
+                  @"List should be split from its paragraph. Got: %@", html);
+    XCTAssertTrue([html containsString:@"<li>b</li>"],
+                  @"List should render. Got: %@", html);
+}
+
+- (void)testBareFenceInsideParagraphKeepsLaterListFixes
+{
+    NSString *html = [self fencedCodeHTMLForMarkdown:
+        @"Intro:\n```\n\nSteps:\n- a\n```\n"];
+
+    XCTAssertTrue([html containsString:@"<ul>"],
+                  @"List should render. Got: %@", html);
+}
+
+- (void)testListFixesApplyBetweenBackticksWithFencedCodeOff
+{
+    NSString *html = [self htmlForMarkdown:@"```\nSteps:\n- a\n- b\n```\n"
+                                extensions:0];
+
+    XCTAssertTrue([html containsString:@"<li>a</li>"],
+                  @"List should render. Got: %@", html);
 }
 
 @end
