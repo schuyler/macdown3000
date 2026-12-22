@@ -28,7 +28,7 @@
 @end
 
 
-static NSString * const kLightEditor = @"Tomorrow+";
+static NSString * const kLightEditor = @"Mou Paper+";
 static NSString * const kDarkEditor = @"Mou Night+";
 static NSString * const kLightStyle = @"GitHub2";
 static NSString * const kDarkStyle = @"Github2 (dark)";
@@ -154,6 +154,11 @@ static void MPSet(MPPreferences *preferences, NSString *key, id value)
 {
     self.document = [[MPDocument alloc] init];
     XCTAssertNotNil(MPLoadDocumentWindow(self.document));
+    // The document sets up its editor in a block it queues on the main queue.
+    MPDocument *document = self.document;
+    XCTAssertTrue(MPRunLoopUntil(5, ^BOOL{
+        return [[[document valueForKey:@"highlighter"] valueForKey:@"isActive"] boolValue];
+    }), @"the editor must finish setting up");
     [self.document.renderer render];
     return self.document;
 }
