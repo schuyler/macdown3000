@@ -195,7 +195,7 @@ static void MPSet(MPPreferences *preferences, NSString *key, id value)
     XCTAssertEqualObjects(tags, (@[@0, @1, @2]));
     NSDictionary *binding = [popup infoForBinding:NSSelectedTagBinding];
     XCTAssertEqualObjects(binding[NSObservedKeyPathKey],
-                          @"preferences.appAppearance");
+                          @"self.preferences.appAppearance");
 
     MPPreferences *fresh = [self isolatedPreferences];
     XCTAssertEqualObjects(MPGet(fresh, @"appAppearance"), @0);
@@ -220,7 +220,10 @@ static void MPSet(MPPreferences *preferences, NSString *key, id value)
         [pane performSelector:action withObject:nil];
         XCTAssertTrue(MPIsDark(NSApp.effectiveAppearance),
                       @"the popup action must make the app dark");
-        XCTAssertTrue(MPIsDark(window.effectiveAppearance),
+        // A deferred window picks up the app appearance on the next run-loop turn.
+        XCTAssertTrue(MPRunLoopUntil(1.0, ^BOOL{
+                          return MPIsDark(window.effectiveAppearance);
+                      }),
                       @"open windows must follow");
     }
 
@@ -266,6 +269,7 @@ static void MPSet(MPPreferences *preferences, NSString *key, id value)
         @"editorStyleName": kLightEditor, @"editorDarkStyleName": kDarkEditor,
         @"htmlStyleName": kLightStyle, @"htmlDarkStyleName": kDarkStyle,
     }];
+    NSApp.appearance = MPAqua();
     MPDocument *document = [self loadedDocument];
     NSString *style = document.renderer.styleName;
     CGFloat brightness = MPBrightness([self editorBackgroundOfDocument:document]);
