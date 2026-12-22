@@ -1,4 +1,6 @@
 MIN_DEPLOYMENT_TARGET = '11.0'
+# Xcode 27 refuses targets below 12.0; builds on Xcode 26 and earlier keep 11.0.
+XCODE_27_DEPLOYMENT_TARGET = '12.0'
 
 platform :osx, MIN_DEPLOYMENT_TARGET
 
@@ -48,6 +50,7 @@ post_install do |installer|
       if config.build_settings['MACOSX_DEPLOYMENT_TARGET'].to_f < MIN_DEPLOYMENT_TARGET.to_f
         config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = MIN_DEPLOYMENT_TARGET
       end
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET[sdk=macosx27*]'] = XCODE_27_DEPLOYMENT_TARGET
     end
   end
 end
