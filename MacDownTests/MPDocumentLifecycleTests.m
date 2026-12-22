@@ -1194,6 +1194,98 @@
     XCTAssertEqual(editor.selectedRange.length, 0u);
 }
 
+- (void)toggleBlockMarker:(NSString *)action
+{
+    if ([action isEqualToString:@"ol"])
+        [self.document toggleOrderedList:nil];
+    else if ([action isEqualToString:@"ul"])
+        [self.document toggleUnorderedList:nil];
+    else
+        [self.document toggleBlockquote:nil];
+}
+
+- (void)testToggleBlockMarkersKeepSelectionAcrossEmptyLine
+{
+    NSString *m = [MPPreferences sharedInstance].editorUnorderedListMarker;
+    NSArray *rows = @[
+        @[@"ol", @"a\n\nb", [NSValue valueWithRange:NSMakeRange(0, 4)],
+          @"1. a\n1. \n1. b", [NSValue valueWithRange:NSMakeRange(3, 10)]],
+        @[@"ul", @"a\n\nb", [NSValue valueWithRange:NSMakeRange(0, 4)],
+          [NSString stringWithFormat:@"%@a\n%@\n%@b", m, m, m],
+          [NSValue valueWithRange:NSMakeRange(2, 8)]],
+        @[@"bq", @"a\n\nb", [NSValue valueWithRange:NSMakeRange(0, 4)],
+          @"> a\n> \n> b", [NSValue valueWithRange:NSMakeRange(2, 8)]],
+        @[@"bq", @"a\n\n  b", [NSValue valueWithRange:NSMakeRange(0, 6)],
+          @"> a\n> \n>   b", [NSValue valueWithRange:NSMakeRange(2, 10)]],
+    ];
+    for (NSArray *row in rows)
+    {
+        NSString *action = row[0];
+        NSString *start = row[1];
+        NSRange startRange = [row[2] rangeValue];
+        NSRange onRange = [row[4] rangeValue];
+        MPEditorView *editor = [self editorWithString:start
+                                            selection:startRange];
+        [self toggleBlockMarker:action];
+        XCTAssertEqualObjects(editor.string, row[3], @"%@ on: %@", action, start);
+        XCTAssertEqual(editor.selectedRange.location, onRange.location,
+                       @"%@ on: %@", action, start);
+        XCTAssertEqual(editor.selectedRange.length, onRange.length,
+                       @"%@ on: %@", action, start);
+
+        [self toggleBlockMarker:action];
+        XCTAssertEqualObjects(editor.string, start, @"%@ off: %@", action, start);
+        XCTAssertEqual(editor.selectedRange.location, startRange.location,
+                       @"%@ off: %@", action, start);
+        XCTAssertEqual(editor.selectedRange.length, startRange.length,
+                       @"%@ off: %@", action, start);
+    }
+}
+
+- (void)testToggleBlockMarkersRemoveEmptyAndWideMarkers
+{
+    NSArray *rows = @[
+        @[@"ol", @"12. ", @""],
+        @[@"ol", @"1.  two spaces", @" two spaces"],
+        @[@"ol", @"1.\ttab", @"tab"],
+        @[@"ul", @"- ", @""],
+        @[@"ul", @"*  two", @" two"],
+        @[@"ul", @"+\ttab", @"tab"],
+        @[@"bq", @"> ", @""],
+        @[@"bq", @">  two", @" two"],
+        @[@"bq", @">\ttab", @"tab"],
+    ];
+    for (NSArray *row in rows)
+    {
+        MPEditorView *editor = [self editorWithString:row[1]
+                                            selection:NSMakeRange(0, 0)];
+        [self toggleBlockMarker:row[0]];
+        XCTAssertEqualObjects(editor.string, row[2], @"%@: %@", row[0], row[1]);
+        XCTAssertEqual(editor.selectedRange.location, 0u,
+                       @"%@: %@", row[0], row[1]);
+        XCTAssertEqual(editor.selectedRange.length, 0u,
+                       @"%@: %@", row[0], row[1]);
+    }
+}
+
+- (void)testToggleBlockMarkersLeaveNonMarkersAlone
+{
+    NSString *m = [MPPreferences sharedInstance].editorUnorderedListMarker;
+    NSArray *rows = @[
+        @[@"ol", @"1.5 apples", @"1. 1.5 apples"],
+        @[@"ul", @"-not a list",
+          [m stringByAppendingString:@"-not a list"]],
+        @[@"bq", @">quote", @"> >quote"],
+    ];
+    for (NSArray *row in rows)
+    {
+        MPEditorView *editor = [self editorWithString:row[1]
+                                            selection:NSMakeRange(0, 0)];
+        [self toggleBlockMarker:row[0]];
+        XCTAssertEqualObjects(editor.string, row[2], @"%@: %@", row[0], row[1]);
+    }
+}
+
 - (void)testHighlighterFootnoteFlagFollowsPreference
 {
     MPPreferences *preferences = [MPPreferences sharedInstance];

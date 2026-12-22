@@ -101,7 +101,7 @@ graduating an RC adds a commit, so an RC and its final never collide.
 
 `LSMinimumSystemVersion` in the source plist is the literal string
 `${MACOSX_DEPLOYMENT_TARGET}`; Xcode resolves it at build time. §3.6 step 4 reads the
-value from `project.pbxproj` instead.
+value from the tag's `project.pbxproj` instead.
 
 ---
 
@@ -281,12 +281,13 @@ the key. Derivations, in order, all before signing:
 3. **Bundle version** = `git rev-list --count TAG`. Same commit count
    `Tools/utils.sh:get_bundle_version()` produced at build time — the CI checkout puts
    the tag at HEAD, so the numbers agree.
-4. **Minimum system version** — extract `MACOSX_DEPLOYMENT_TARGET` from
-   `MacDown 3000.xcodeproj/project.pbxproj` with a regex; the source plist holds only the
+4. **Minimum system version** — extract `MACOSX_DEPLOYMENT_TARGET` with a regex from
+   `git show TAG:MacDown 3000.xcodeproj/project.pbxproj` (the tagged build's value, not
+   the working tree's); the source plist holds only the
    literal `${MACOSX_DEPLOYMENT_TARGET}` placeholder that Xcode resolves at build time.
    The pbxproj currently carries the setting at 12 sites, all agreeing on `11.0`; the
    script asserts one distinct value across all matches and errors naming the drift if
-   not. No new dependency — this is a stdlib file read.
+   not.
 5. **Description** — `git show TAG:CHANGELOG.md`, then extract the section whose heading
    line begins with `## [VERSION]` — the closing bracket is part of the match, so
    `## [3000.0.7]` and `## [3000.0.7-rc.1]` never collide; what follows on the same line

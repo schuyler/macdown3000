@@ -167,6 +167,113 @@ NS_INLINE BOOL MPFollowsOpenBracket(NSString *text, NSUInteger location)
     return NO;
 }
 
+// Ranges of fenced code at the margin, each from the start of the line
+// after the opening fence to the end of the closing fence line. A fence
+// opens a block only where Hoedown will see it at the start of a block
+// once the fence pass has run; the scan stops at the first fence that
+// doesn't, since pairing it would put every later block out of phase.
+// Fences indented by one to three spaces are ignored. A block left open at
+// the end of the text gives no range.
+NS_INLINE NSArray<NSValue *> *MPFencedCodeRanges(
+    NSString *text, int flags, NSRegularExpression *fenceRegex)
+{
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    if (!(flags & HOEDOWN_EXT_FENCED_CODE))
+        return ranges;
+
+    // The lookahead copies parse_codefence(): a line with another run of
+    // three fence characters after the info string is a code span.
+    static NSRegularExpression *lineRegex = nil;
+    static dispatch_once_t lineToken;
+    dispatch_once(&lineToken, ^{
+        NSString *pattern = @"^(`{3,}+(?![^\\n]*```)|~{3,}+(?![^\\n]*~~~))"
+                            @"([^\\n]*)$";
+        lineRegex = [[NSRegularExpression alloc]
+            initWithPattern:pattern
+                    options:NSRegularExpressionAnchorsMatchLines
+                      error:NULL];
+    });
+
+    NSCharacterSet *blanks =
+        [NSCharacterSet characterSetWithCharactersInString:@" \t"];
+    NSString *opener = nil;
+    NSUInteger contentStart = 0;
+    NSArray *lines = [lineRegex matchesInString:text options:0
+                                          range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *line in lines)
+    {
+        NSString *run = [text substringWithRange:[line rangeAtIndex:1]];
+        NSString *rest = [text substringWithRange:[line rangeAtIndex:2]];
+        if (opener)
+        {
+            // Hoedown closes on the same run, followed only by blanks.
+            if ([run isEqualToString:opener]
+                    && [rest stringByTrimmingCharactersInSet:blanks].length == 0)
+            {
+                NSRange range = NSMakeRange(
+                    contentStart, NSMaxRange(line.range) - contentStart);
+                [ranges addObject:[NSValue valueWithRange:range]];
+                opener = nil;
+            }
+            continue;
+        }
+
+        NSUInteger start = line.range.location;
+        if (start > 0)
+        {
+            NSRange previous =
+                [text lineRangeForRange:NSMakeRange(start - 1, 0)];
+            NSString *previousLine = [text substringWithRange:previous];
+            if ([previousLine stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]].length)
+            {
+                // Trusted only if the fence pass will separate the lines.
+                NSTextCheckingResult *pass = [fenceRegex
+                    firstMatchInString:text options:NSMatchingAnchored
+                                 range:NSMakeRange(previous.location,
+                                         text.length - previous.location)];
+                if (!pass || [pass rangeAtIndex:2].location != start)
+                    break;
+            }
+        }
+        opener = run;
+        contentStart = NSMaxRange(line.range) + 1;
+    }
+    return ranges;
+}
+
+// regex's replacements with template, except matches whose group 2 starts
+// inside one of ranges. Group 2 must be the line the replacement changes.
+NS_INLINE NSString *MPReplaceMatchesOutsideRanges(
+    NSString *text, NSRegularExpression *regex, NSString *template,
+    NSArray<NSValue *> *ranges)
+{
+    NSMutableString *result = [text mutableCopy];
+    NSArray *matches = [regex matchesInString:text options:0
+                                        range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *match in [matches reverseObjectEnumerator])
+    {
+        NSUInteger location = [match rangeAtIndex:2].location;
+        BOOL inside = NO;
+        for (NSValue *range in ranges)
+        {
+            if (NSLocationInRange(location, range.rangeValue))
+            {
+                inside = YES;
+                break;
+            }
+        }
+        if (inside)
+            continue;
+        NSString *replacement = [regex replacementStringForResult:match
+                                                         inString:text
+                                                           offset:0
+                                                         template:template];
+        [result replaceCharactersInRange:match.range withString:replacement];
+    }
+    return result;
+}
+
 /**
  * Preprocess markdown to work around Hoedown parser limitations.
  *
@@ -176,8 +283,11 @@ NS_INLINE BOOL MPFollowsOpenBracket(NSString *text, NSUInteger location)
  * - Issue #37: Square brackets in code blocks parsed as reference links
  * - Issue #25: Adjacent shortcut-style links not rendering correctly
  *
+ * The list and fence passes skip fenced blocks whose fences are at the margin
+ * and pair cleanly, and leave everything from the first fence line they can't
+ * place onward as it is.
+ *
  * KNOWN EDGE CASES (intentionally not handled for simplicity):
- * - Block elements inside existing code blocks may be incorrectly modified
  * - Blockquotes may need special handling
  */
 NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
@@ -242,25 +352,29 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
 
     // Reference-like lines (Issue #37)
     // Matches a line Hoedown's is_ref() or is_footnote() could take for a
-    // definition: at most three spaces, then [id] and ": ".
+    // definition: at most three spaces, then [id] and ": ". Inside fenced
+    // blocks that MPFencedCodeRanges places, a line needs only the colon.
     static NSRegularExpression *referenceRegex = nil;
+    static NSRegularExpression *codeReferenceRegex = nil;
     static dispatch_once_t referenceToken;
     dispatch_once(&referenceToken, ^{
-        NSString *pattern = @"^( {0,3}\\[[^\\]\\n]*\\]): ";
         NSRegularExpressionOptions ops =
             NSRegularExpressionAnchorsMatchLines;
-        referenceRegex = [[NSRegularExpression alloc] initWithPattern:pattern
-                                                              options:ops
-                                                                error:NULL];
+        referenceRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"^( {0,3}\\[[^\\]\\n]*\\]): "
+                    options:ops error:NULL];
+        codeReferenceRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"^( {0,3}\\[[^\\]\\n]*\\]):"
+                    options:ops error:NULL];
     });
 
     NSString *result = text;
-    result = [listRegex stringByReplacingMatchesInString:result options:0
-                                                   range:NSMakeRange(0, result.length)
-                                            withTemplate:@"$1\n\n$2 "];
-    result = [fenceRegex stringByReplacingMatchesInString:result options:0
-                                                    range:NSMakeRange(0, result.length)
-                                             withTemplate:@"$1\n\n$2"];
+    result = MPReplaceMatchesOutsideRanges(
+        result, listRegex, @"$1\n\n$2 ",
+        MPFencedCodeRanges(result, flags, fenceRegex));
+    result = MPReplaceMatchesOutsideRanges(
+        result, fenceRegex, @"$1\n\n$2",
+        MPFencedCodeRanges(result, flags, fenceRegex));
 
     // Issue #25: Convert shortcut links to explicit form when followed by [
     // A match is left as typed when no link reference is involved: its text
@@ -278,6 +392,10 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
         NSRange textRange = [match rangeAtIndex:1];
         NSRange nextRange = [match rangeAtIndex:3];
         NSString *label = [result substringWithRange:textRange];
+        // char_link() handles [^…] as a footnote reference and never reads
+        // the bracket after it.
+        if ((flags & HOEDOWN_EXT_FOOTNOTES) && [label hasPrefix:@"^"])
+            continue;
         NSString *next = nil;
         if (nextRange.location != NSNotFound)
             next = [result substringWithRange:nextRange];
@@ -297,6 +415,17 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text, int flags)
     // Hoedown's is_ref() matches [id]: patterns before code blocks are parsed.
     // Insert zero-width space between ] and : on the lines it could match.
     NSMutableString *mut = [result mutableCopy];
+    NSArray *codeRanges = MPFencedCodeRanges(result, flags, fenceRegex);
+    for (NSValue *value in [codeRanges reverseObjectEnumerator])
+    {
+        NSRange range = value.rangeValue;
+        NSString *code = [mut substringWithRange:range];
+        code = [codeReferenceRegex
+            stringByReplacingMatchesInString:code options:0
+                                       range:NSMakeRange(0, code.length)
+                                withTemplate:@"$1\u200B:"];
+        [mut replaceCharactersInRange:range withString:code];
+    }
     NSArray *blocks = [blockRegex matchesInString:mut options:0
                                             range:NSMakeRange(0, mut.length)];
     for (NSTextCheckingResult *match in [blocks reverseObjectEnumerator]) {

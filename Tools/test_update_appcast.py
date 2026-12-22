@@ -46,6 +46,8 @@ STUB_SIGNATURE = (
 # 32-byte seed, 44 base64 chars, as generate_keys -x exports.
 STUB_KEY = base64.b64encode(b'k' * 32).decode('ascii') + '\n'
 
+PBXPROJ_PATH = 'MacDown 3000.xcodeproj/project.pbxproj'
+
 DEFAULT_SIGN_UPDATE = 'Pods/Sparkle/bin/sign_update'
 
 DEFAULT_URL = ('https://github.com/schuyler/macdown3000/releases/download/'
@@ -1070,15 +1072,15 @@ class TestOutput(AppcastTestCase):
 
 class ReleaseModeTestCase(AppcastTestCase):
     """Fixture for section 3.6 -- release mode derives every per-release
-    input from --release VERSION plus the state of the repo. Four seams
+    input from --release VERSION plus the state of the repo. Three seams
     stand in for the real dependencies, mirroring --sign-update:
 
     --git PATH              a stub recording its argv, serving canned
-                             rev-parse/rev-list/show output.
+                             rev-parse/rev-list/show output, including the
+                             tag's CHANGELOG.md and project.pbxproj.
     --stapler PATH          a stub recording its argv. Real usage is
                              "xcrun stapler" (two words); tests only ever
                              point this at a one-word stub path.
-    --pbxproj PATH          a synthetic project.pbxproj fixture.
     --release-url-base URL  the same construction the real default
                              (https://.../releases/download) uses, pointed
                              at a local HTTP server so the download and the
@@ -1088,6 +1090,9 @@ class ReleaseModeTestCase(AppcastTestCase):
 
     def setUp(self):
         super().setUp()
+        # The copy of project.pbxproj the git stub serves for the tag. It is
+        # deliberately not at PBXPROJ_PATH under the run's cwd, which holds
+        # the working tree's copy.
         self.pbxproj = os.path.join(self.tmp, 'project.pbxproj')
         # tempfile.NamedTemporaryFile() (no dir=) honors TMPDIR, so pointing
         # it here makes "no leftover temp file" assertable without knowing
@@ -1102,6 +1107,13 @@ class ReleaseModeTestCase(AppcastTestCase):
         with open(self.pbxproj, 'w', encoding='utf-8') as f:
             f.writelines(lines)
 
+    def write_working_tree_pbxproj(self, deployment_target):
+        path = os.path.join(self.tmp, PBXPROJ_PATH)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('\t\t\t\tMACOSX_DEPLOYMENT_TARGET = %s;\n'
+                    % deployment_target)
+
     def write_changelog_file(self, text):
         path = os.path.join(self.tmp, 'CHANGELOG.md')
         with open(path, 'w', encoding='utf-8') as f:
@@ -1111,7 +1123,9 @@ class ReleaseModeTestCase(AppcastTestCase):
     def make_git(self, tag_exists=True, commit_count='4837',
                 changelog_path=None, name='git', argv_log=None):
         """A stub standing in for git. Understands exactly the three
-        subcommands section 3.6 uses; anything else exits 1."""
+        subcommands section 3.6 uses; anything else exits 1. `show` serves
+        the changelog and the pbxproj fixture by object name; the object is
+        one argument because the pbxproj path contains a space."""
         def quote(value):
             return "'" + value.replace("'", "'\\''") + "'"
 
@@ -1122,10 +1136,14 @@ class ReleaseModeTestCase(AppcastTestCase):
             'case "$1" in\n'
             '  rev-parse) exit ' + ('0' if tag_exists else '1') + ' ;;\n'
             '  rev-list) echo ' + quote(commit_count) + ' ;;\n'
-            '  show) ' + (
+            '  show) case "$2" in\n'
+            '    *:CHANGELOG.md) ' + (
                 'cat ' + quote(changelog_path)
                 if changelog_path else 'exit 1'
             ) + ' ;;\n'
+            '    *:' + quote(PBXPROJ_PATH) + ') cat ' + quote(self.pbxproj) + ' ;;\n'
+            '    *) exit 1 ;;\n'
+            '  esac ;;\n'
             '  *) exit 1 ;;\n'
             'esac\n'
         )
@@ -1186,7 +1204,7 @@ class ReleaseModeTestCase(AppcastTestCase):
 
     def run_release(self, version='3000.1.0', extra=None, key=STUB_KEY,
                     appcast=None, sign_update=None, git=None, stapler=None,
-                    pbxproj=None, release_url_base=None, dry_run=False,
+                    release_url_base=None, dry_run=False,
                     env=None, cwd=None):
         argv = [
             sys.executable, SCRIPT, '--release', version,
@@ -1198,8 +1216,6 @@ class ReleaseModeTestCase(AppcastTestCase):
             argv += ['--git', git]
         if stapler is not None:
             argv += ['--stapler', stapler]
-        if pbxproj is not None:
-            argv += ['--pbxproj', pbxproj]
         if release_url_base is not None:
             argv += ['--release-url-base', release_url_base]
         if dry_run:
@@ -1241,7 +1257,7 @@ class ReleaseModeTestCase(AppcastTestCase):
             requested=requested)
         stapler = self.make_stapler()
         return tag, dict(version=version, git=git, stapler=stapler,
-                         pbxproj=self.pbxproj, release_url_base=base)
+                         release_url_base=base)
 
 
 class TestReleaseShapeRegex(ReleaseModeTestCase):
@@ -1396,7 +1412,7 @@ class TestTagAndChannelDerivation(ReleaseModeTestCase):
         stapler = self.make_stapler()
 
         proc = self.run_release(version=version, git=git, stapler=stapler,
-                                pbxproj=self.pbxproj, release_url_base=base)
+                                release_url_base=base)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
         rev_parse_calls = [
@@ -1458,13 +1474,33 @@ class TestMinimumSystemVersionDerivation(ReleaseModeTestCase):
         self.assertIn('11.0', proc.stderr)
         self.assertIn('12.0', proc.stderr)
 
-    def test_zero_matches_is_refused_and_names_the_pbxproj_path(self):
+    def test_zero_matches_is_refused_and_names_the_pbxproj_path_and_tag(self):
         version = '3000.1.0'
         tag, kwargs = self.full_release_fixture(
             version=version, deployment_targets=())
         proc = self.run_release(**kwargs)
         self.assertEqual(proc.returncode, 1)
-        self.assertIn(self.pbxproj, proc.stderr)
+        self.assertIn(PBXPROJ_PATH, proc.stderr)
+        self.assertIn(tag, proc.stderr)
+
+    def test_drift_error_names_the_pbxproj_path_and_tag(self):
+        tag, kwargs = self.full_release_fixture(
+            deployment_targets=('11.0', '12.0'))
+        proc = self.run_release(**kwargs)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(PBXPROJ_PATH, proc.stderr)
+        self.assertIn(tag, proc.stderr)
+
+    def test_value_comes_from_the_tag_not_the_working_tree(self):
+        tag, kwargs = self.full_release_fixture(deployment_targets=('11.0',))
+        self.write_working_tree_pbxproj('13.0')
+        proc = self.run_release(**kwargs)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.sole_item().findtext(SP + 'minimumSystemVersion'), '11.0')
+        calls = open(os.path.join(self.tmp, 'git.argv'),
+                    encoding='utf-8').read().splitlines()
+        self.assertIn('show %s:%s' % (tag, PBXPROJ_PATH), calls)
 
 
 class TestChangelogExtraction(ReleaseModeTestCase):
@@ -1480,7 +1516,7 @@ class TestChangelogExtraction(ReleaseModeTestCase):
         stapler = self.make_stapler()
         return tag, self.run_release(
             version=version, git=git, stapler=stapler,
-            pbxproj=self.pbxproj, release_url_base=base)
+            release_url_base=base)
 
     def test_reads_the_changelog_via_git_show(self):
         tag, proc = self.run_with_changelog(
@@ -1600,7 +1636,7 @@ class TestDmgDownload(ReleaseModeTestCase):
         base = self.start_dmg_server({})  # nothing served -> every path 404s
         stapler = self.make_stapler()
         proc = self.run_release(version=version, git=git, stapler=stapler,
-                                pbxproj=self.pbxproj, release_url_base=base)
+                                release_url_base=base)
         self.assertEqual(proc.returncode, 1)
         self.assertIn('%s/%s/MacDown-%s.dmg' % (base, tag, version),
                       proc.stderr)
