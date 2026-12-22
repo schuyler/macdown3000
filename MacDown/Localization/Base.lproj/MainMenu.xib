@@ -603,6 +603,28 @@
                                     <action selector="toggleImage:" target="-1" id="xuX-4U-p9x"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Insert Table" id="13x-A5-EcZ">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="insertMarkdownTable:" target="-1" id="XaP-kB-dXn"/>
+                                    <binding destination="eq0-c4-vgQ" name="hidden" keyPath="self.preferences.extensionTables" id="cA9-Hf-Y92">
+                                        <dictionary key="options">
+                                            <string key="NSValueTransformerName">NSNegateBoolean</string>
+                                        </dictionary>
+                                    </binding>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Insert Code Block" id="u7L-8g-glT">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="insertCodeBlock:" target="-1" id="zr8-u9-Hyb"/>
+                                    <binding destination="eq0-c4-vgQ" name="hidden" keyPath="self.preferences.extensionFencedCode" id="Cc6-xe-klt">
+                                        <dictionary key="options">
+                                            <string key="NSValueTransformerName">NSNegateBoolean</string>
+                                        </dictionary>
+                                    </binding>
+                                </connections>
+                            </menuItem>
                             <menuItem title="New Paragraph" id="zHE-JL-8eu">
                                 <string key="keyEquivalent" base64-UTF8="YES">
 DQ

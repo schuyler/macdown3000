@@ -3355,41 +3355,29 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 }
 
 /**
- * Issue #278: Compute how to insert a fixed 3-column Markdown table into
- * `content` at `selectedRange`.
+ * Pads `core` as its own block at `selectedRange` in `content`: exactly one
+ * blank line above and below (Markdown requires one around a table or fenced
+ * block), none above at the start of the document, one trailing newline at
+ * its end. An empty selection mid-line snaps to the end of that line, so a
+ * block never splits a line and a repeated insert never lands inside a
+ * previously inserted block. A non-empty selection is replaced.
  *
- * The table is always emitted as its own block, separated from surrounding
- * content by exactly one blank line above and below (Markdown requires a blank
- * line around a table for it to be recognized). When the selection is empty,
- * the insertion point is snapped to the end of the current line first, so a
- * table never splits a line and a *repeated* insert never lands inside a
- * previously inserted table cell (the nesting/corruption reported against
- * rc.1). When the selection is non-empty it is replaced, preserving the prior
- * "replace selection" behavior.
- *
- * Returns the string to insert; `outReplacementRange` receives the (possibly
- * snapped) range in `content` to replace; `outCaretLocation` receives the
- * absolute caret location, which lands inside the first body cell so the user
- * can start typing immediately.
+ * `outReplacementRange` receives the (clamped, possibly snapped) range to
+ * replace; `outCoreStart` the absolute location of core[0] after replacement.
  *
  * Pure function: no view, layout, or DOM dependencies, so it is unit-testable
  * headless.
  */
-+ (NSString *)tableInsertionForContent:(NSString *)content
-                         selectedRange:(NSRange)selectedRange
-                      replacementRange:(NSRange *)outReplacementRange
-                         caretLocation:(NSUInteger *)outCaretLocation
++ (NSString *)blockInsertion:(NSString *)core
+                  forContent:(NSString *)content
+               selectedRange:(NSRange)selectedRange
+            replacementRange:(NSRange *)outReplacementRange
+                   coreStart:(NSUInteger *)outCoreStart
 {
-    static NSString *const core = @"| Column 1 | Column 2 | Column 3 |\n"
-                                  @"| --- | --- | --- |\n"
-                                  @"|  |  |  |";
-    NSUInteger caretOffsetInCore = [core rangeOfString:@"|  |"].location + 2;
-
     if (content == nil)
         content = @"";
     NSUInteger length = content.length;
 
-    // Defensively clamp the incoming range to the content bounds.
     NSUInteger start = selectedRange.location > length ? length
                                                        : selectedRange.location;
     NSUInteger end = NSMaxRange(selectedRange) > length ? length
@@ -3397,11 +3385,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     if (end < start)
         end = start;
 
-    // Empty selection (a caret): if the caret sits in the middle of a line,
-    // snap it to the end of that line so the table is emitted as its own block
-    // and never lands inside an existing table cell (the repeated-insert
-    // corruption). A caret already at the start of a line is left alone, so the
-    // table is inserted there rather than after the line.
+    // A caret already at the start of a line is left alone, so the block is
+    // inserted there rather than after the line.
     if (start == end)
     {
         BOOL atLineStart = (start == 0)
@@ -3414,8 +3399,6 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         }
     }
 
-    // Count blank-line padding that already exists around the insertion point so
-    // we add exactly one blank line of separation on each side.
     NSUInteger leadingExisting = 0;
     for (NSUInteger i = start; i > 0 && [content characterAtIndex:i - 1] == '\n'; i--)
         leadingExisting++;
@@ -3431,46 +3414,134 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     NSMutableString *result = [NSMutableString string];
     for (NSUInteger i = 0; i < leadingNeeded; i++)
         [result appendString:@"\n"];
-    NSUInteger caretWithinResult = result.length + caretOffsetInCore;
+    NSUInteger coreOffset = result.length;
     [result appendString:core];
     for (NSUInteger i = 0; i < trailingNeeded; i++)
         [result appendString:@"\n"];
 
     if (outReplacementRange)
         *outReplacementRange = NSMakeRange(start, end - start);
-    if (outCaretLocation)
-        *outCaretLocation = start + caretWithinResult;
+    if (outCoreStart)
+        *outCoreStart = start + coreOffset;
     return result;
 }
 
-- (IBAction)insertTable:(id)sender
+/**
+ * Issue #278: Compute how to insert a fixed 3-column Markdown table into
+ * `content` at `selectedRange`, padded by `+blockInsertion:...`.
+ *
+ * `outCaretLocation` receives the absolute caret location, which lands inside
+ * the first body cell so the user can start typing immediately.
+ */
++ (NSString *)tableInsertionForContent:(NSString *)content
+                         selectedRange:(NSRange)selectedRange
+                      replacementRange:(NSRange *)outReplacementRange
+                         caretLocation:(NSUInteger *)outCaretLocation
 {
-    [self.editor commitMarkedText];
-    NSString *content = self.editor.string ?: @"";
-    NSRange replacementRange = NSMakeRange(0, 0);
-    NSUInteger caretLocation = 0;
-    NSString *inserted =
-        [MPDocument tableInsertionForContent:content
-                               selectedRange:self.editor.selectedRange
-                            replacementRange:&replacementRange
-                               caretLocation:&caretLocation];
+    static NSString *const core = @"| Column 1 | Column 2 | Column 3 |\n"
+                                  @"| --- | --- | --- |\n"
+                                  @"|  |  |  |";
+    NSUInteger caretOffsetInCore = [core rangeOfString:@"|  |"].location + 2;
+    NSUInteger coreStart = 0;
+    NSString *result = [self blockInsertion:core
+                                 forContent:content
+                              selectedRange:selectedRange
+                           replacementRange:outReplacementRange
+                                  coreStart:&coreStart];
+    if (outCaretLocation)
+        *outCaretLocation = coreStart + caretOffsetInCore;
+    return result;
+}
 
-    // Use the standard undoable mutation sequence rather than
-    // insertText:replacementRange:. The latter is an NSTextInputClient callback
-    // whose behavior depends on which pane is first responder, which is why the
-    // toolbar button (whose target is the document) failed when the editor pane
-    // had focus. shouldChangeTextInRange:/replaceCharactersInRange:/didChangeText
-    // mutates the text storage directly regardless of first responder, registers
-    // a single undo step, and fires NSTextDidChangeNotification so the
-    // highlighter re-parses.
-    if (![self.editor shouldChangeTextInRange:replacementRange
-                            replacementString:inserted])
+/**
+ * Issue #484: Compute how to wrap the selected lines of `content` in a fenced
+ * code block, or insert an empty fence for an empty selection. Padded by
+ * `+blockInsertion:...`. `outCaretLocation` lands right after the opening
+ * fence, where the language ID goes.
+ */
++ (NSString *)codeBlockInsertionForContent:(NSString *)content
+                             selectedRange:(NSRange)selectedRange
+                          replacementRange:(NSRange *)outReplacementRange
+                             caretLocation:(NSUInteger *)outCaretLocation
+{
+    static NSString *const fence = @"```";
+    NSRange range = selectedRange;
+
+    NSString *body = @"";
+    if (range.length > 0)
+    {
+        // The trailing newline stays outside the replaced range so it serves
+        // as the separator after the closing fence.
+        range = [content lineRangeForRange:range];
+        if ([content characterAtIndex:NSMaxRange(range) - 1] == '\n')
+            range.length--;
+        body = [content substringWithRange:range];
+    }
+    NSString *core = [NSString stringWithFormat:@"%@\n%@%@%@", fence, body,
+                      body.length ? @"\n" : @"", fence];
+    NSUInteger coreStart = 0;
+    NSString *result = [self blockInsertion:core
+                                 forContent:content
+                              selectedRange:range
+                           replacementRange:outReplacementRange
+                                  coreStart:&coreStart];
+    if (outCaretLocation)
+        *outCaretLocation = coreStart + fence.length;
+    return result;
+}
+
+/**
+ * Replaces `range` with `string` as one undoable edit and puts the caret at
+ * `caretLocation`.
+ *
+ * Uses shouldChangeTextInRange:/replaceCharactersInRange:/didChangeText rather
+ * than insertText:replacementRange:. The latter is an NSTextInputClient
+ * callback whose behavior depends on which pane is first responder, which is
+ * why a toolbar button (whose target is the document) failed when the editor
+ * pane had focus. This sequence mutates the text storage directly regardless
+ * of first responder, registers a single undo step, and fires
+ * NSTextDidChangeNotification so the highlighter re-parses.
+ */
+- (void)replaceEditorCharactersInRange:(NSRange)range
+                            withString:(NSString *)string
+                         caretLocation:(NSUInteger)caretLocation
+{
+    if (![self.editor shouldChangeTextInRange:range replacementString:string])
         return;
-    [self.editor.textStorage replaceCharactersInRange:replacementRange
-                                           withString:inserted];
+    [self.editor.textStorage replaceCharactersInRange:range withString:string];
     [self.editor didChangeText];
     self.editor.selectedRange = NSMakeRange(caretLocation, 0);
     [self.editor scrollRangeToVisible:self.editor.selectedRange];
+}
+
+- (IBAction)insertMarkdownTable:(id)sender
+{
+    [self.editor commitMarkedText];
+    NSRange replacementRange = NSMakeRange(0, 0);
+    NSUInteger caretLocation = 0;
+    NSString *inserted =
+        [MPDocument tableInsertionForContent:self.editor.string ?: @""
+                               selectedRange:self.editor.selectedRange
+                            replacementRange:&replacementRange
+                               caretLocation:&caretLocation];
+    [self replaceEditorCharactersInRange:replacementRange
+                              withString:inserted
+                           caretLocation:caretLocation];
+}
+
+- (IBAction)insertCodeBlock:(id)sender
+{
+    [self.editor commitMarkedText];
+    NSRange replacementRange = NSMakeRange(0, 0);
+    NSUInteger caretLocation = 0;
+    NSString *inserted =
+        [MPDocument codeBlockInsertionForContent:self.editor.string ?: @""
+                                   selectedRange:self.editor.selectedRange
+                                replacementRange:&replacementRange
+                                   caretLocation:&caretLocation];
+    [self replaceEditorCharactersInRange:replacementRange
+                              withString:inserted
+                           caretLocation:caretLocation];
 }
 
 - (IBAction)toggleOrderedList:(id)sender
