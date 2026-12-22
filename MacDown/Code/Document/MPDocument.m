@@ -1429,6 +1429,9 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 {
     self.documentClosed = YES;
     [self stopFileWatching];
+    // Resource watchers outlive saves, which restart only the document's own
+    // watcher, so that the stamps and the watching survive a save.
+    [self.resourceWatcherSet stopAll];
     [self.renderCompletionHandlers removeAllObjects];
     self.pdfExportURL = nil;
     self.renderer.delegate = nil;
@@ -5398,7 +5401,6 @@ to link outside that scope.", \
     self.externalChangeCoalescePending = NO;
     [self.fileWatcher stopWatching];
     self.fileWatcher = nil;
-    [self.resourceWatcherSet stopAll];
 }
 
 // Entry point from the file watcher. Everything here is about deciding whether
