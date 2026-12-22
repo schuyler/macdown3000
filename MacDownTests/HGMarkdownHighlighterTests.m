@@ -562,14 +562,17 @@
 // <br> or <span> stands out from body text in the editor.
 - (void)testAllBundledThemesDefineHTMLForegroundColor
 {
-    NSArray *themeNames = MPListEntriesForDirectory(
-        kMPThemesDirectoryName,
-        MPFileNameHasExtensionProcessor(kMPThemeFileExtension));
-    XCTAssertTrue(themeNames.count > 0,
+    // The app bundle's themes, not the copies in Application Support,
+    // which are never refreshed once copied.
+    NSArray *themePaths = [[NSBundle mainBundle]
+        pathsForResourcesOfType:kMPThemeFileExtension
+                    inDirectory:kMPThemesDirectoryName];
+    XCTAssertTrue(themePaths.count > 0,
                   @"Should find bundled editor themes to test");
 
-    for (NSString *name in themeNames) {
-        NSString *stylesheet = MPReadFileOfPath(MPThemePathForName(name));
+    for (NSString *path in themePaths) {
+        NSString *name = path.lastPathComponent;
+        NSString *stylesheet = MPReadFileOfPath(path);
         XCTAssertTrue(stylesheet.length > 0,
                       @"Theme '%@' should have readable content", name);
 
@@ -587,14 +590,17 @@
 // <div>...</div> block) so it is visually distinct in the editor.
 - (void)testAllBundledThemesDefineHTMLBlockForegroundColor
 {
-    NSArray *themeNames = MPListEntriesForDirectory(
-        kMPThemesDirectoryName,
-        MPFileNameHasExtensionProcessor(kMPThemeFileExtension));
-    XCTAssertTrue(themeNames.count > 0,
+    // The app bundle's themes, not the copies in Application Support,
+    // which are never refreshed once copied.
+    NSArray *themePaths = [[NSBundle mainBundle]
+        pathsForResourcesOfType:kMPThemeFileExtension
+                    inDirectory:kMPThemesDirectoryName];
+    XCTAssertTrue(themePaths.count > 0,
                   @"Should find bundled editor themes to test");
 
-    for (NSString *name in themeNames) {
-        NSString *stylesheet = MPReadFileOfPath(MPThemePathForName(name));
+    for (NSString *path in themePaths) {
+        NSString *name = path.lastPathComponent;
+        NSString *stylesheet = MPReadFileOfPath(path);
         XCTAssertTrue(stylesheet.length > 0,
                       @"Theme '%@' should have readable content", name);
 
