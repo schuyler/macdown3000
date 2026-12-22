@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 /// UI acceptance smoke tests for MacDown 3000.
@@ -486,5 +487,91 @@ final class MacDownUITests: XCTestCase {
         editor.typeKey("a", modifierFlags: .command)
         editor.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
         app.typeKey("w", modifierFlags: .command)
+    }
+
+    /// Typing shows in the preview while the first load is held up by a slow image (#692).
+    func testPreviewShowsTypingWhileImageLoads() throws {
+        let slowRequested = expectation(description: "slow image requested")
+        slowRequested.assertForOverFulfill = false
+        let server = try SlowImageServer { slowRequested.fulfill() }
+        addTeardownBlock { server.stop() }
+
+        let file = try makeTemporaryDirectory().appendingPathComponent("slow.md")
+        try "![slow](http://127.0.0.1:\(server.port)/slow.png)\n\n"
+            .write(to: file, atomically: true, encoding: .utf8)
+        let window = openDocument(at: file)
+        wait(for: [slowRequested], timeout: 10)
+
+        let editor = window.textViews["editor-text-view"]
+        editor.click()
+        app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: .command)
+        let marker = "Typed" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        app.typeText(marker)
+
+        let shown = app.webViews.staticTexts.matching(
+            NSPredicate(format: "value CONTAINS %@", marker)).firstMatch
+        XCTAssertTrue(shown.waitForExistence(timeout: 10),
+                      "The preview must show typing while the image is still loading")
+
+        app.typeKey("w", modifierFlags: .command)
+    }
+}
+
+
+/// Serves response headers for any request and then trickles the body one byte
+/// every 5 s without ever finishing, which keeps the client's load in flight
+/// past WebKit's 60 s idle timeout.
+private final class SlowImageServer {
+    private let queue = DispatchQueue(label: "SlowImageServer")
+    private let listener: NWListener
+    private var connections: [NWConnection] = []
+    private let onSlowRequest: () -> Void
+    private(set) var port: UInt16 = 0
+
+    init(onSlowRequest: @escaping () -> Void) throws {
+        self.onSlowRequest = onSlowRequest
+        let parameters = NWParameters.tcp
+        parameters.acceptLocalOnly = true
+        listener = try NWListener(using: parameters, on: .any)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [unowned self] in self.accept($0) }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 10) == .success,
+              let port = listener.port?.rawValue else {
+            throw NSError(domain: "SlowImageServer", code: 1)
+        }
+        self.port = port
+    }
+
+    private func accept(_ connection: NWConnection) {
+        connections.append(connection)
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
+            [unowned self] data, _, _, _ in
+            if let data = data, String(decoding: data, as: UTF8.self).hasPrefix("GET /slow.png") {
+                self.onSlowRequest()
+            }
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                + "Content-Length: 100000000\r\n\r\n"
+            connection.send(content: Data(headers.utf8), completion: .contentProcessed { _ in
+                self.trickle(connection)
+            })
+        }
+    }
+
+    private func trickle(_ connection: NWConnection) {
+        queue.asyncAfter(deadline: .now() + 5) { [unowned self] in
+            connection.send(content: Data([0]), completion: .contentProcessed { error in
+                if error == nil { self.trickle(connection) }
+            })
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            connections.forEach { $0.cancel() }
+            listener.cancel()
+        }
     }
 }

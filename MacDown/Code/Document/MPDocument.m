@@ -2121,6 +2121,24 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     }
 }
 
+// Issue #765: a full load held up by a slow subresource, such as a remote
+// image, may never finish. Once its document is parsed, a render can replace
+// the body in place, so the renders deferred while it loaded go ahead here.
+// WebKit calls this optional delegate method (WebFrameLoadDelegatePrivate.h)
+// when the frame's DOM is complete, before its subresources have loaded.
+- (void)webView:(WebView *)sender didFinishDocumentLoadForFrame:(WebFrame *)frame
+{
+    if (frame != sender.mainFrame)
+        return;
+
+    self.alreadyRenderingInWeb = NO;
+    if (self.renderToWebPending)
+    {
+        self.renderToWebPending = NO;
+        [self.renderer parseAndRenderNow];
+    }
+}
+
 - (void)webView:(WebView *)sender didFinishLoadForFrame:(WebFrame *)frame
 {
     // If MathJax is on, the on-completion callback will be invoked by the
@@ -2500,8 +2518,10 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
                 // Issue #325 / Commit 8 (gap 9): Set up MathJax completion callback to
                 // update header locations after typesetting, which may change document height.
-                // This overwrites the initial-load "End" listener, which is safe because
-                // isPreviewReady guarantees the initial load completed.
+                // This overwrites the "End" listener of the page's full load. That
+                // load has at least finished parsing: before the first load
+                // completes renders reload the page, and while a later full
+                // load is still parsing they wait for it.
                 //
                 // Generation counter: increment before capturing so that stale callbacks
                 // from a superseded render are no-ops. Only the most recent render's
