@@ -1173,8 +1173,8 @@ static NSString * const kMPTestPrismAbsenceMarker = @"Prism.highlightAll";
  * correctly without requiring a blank line (CommonMark/GFM behavior).
  *
  * NOTE: The simple regex fix has known edge cases:
- * - Lists inside fenced code blocks may be incorrectly modified
- * - Lists inside indented code blocks may be incorrectly modified
+ * - Lists inside fenced code blocks are left as written only when the fences
+ *   are at the margin and pair cleanly
  * - Blockquotes may need special handling
  * These edge cases are intentionally not addressed for simplicity.
  */
@@ -1254,10 +1254,12 @@ static NSString * const kMPTestPrismAbsenceMarker = @"Prism.highlightAll";
 #pragma mark - Issue #37: Zero-Width Space in Fenced Code
 
 /**
- * The Issue #37 workaround puts a zero-width space between "]" and ": " on
+ * The Issue #37 workaround puts a zero-width space between "]" and ":" on
  * fenced code lines that Hoedown could take for a reference definition:
- * those that start, after at most three spaces, with "[id]: ". Other code
- * must be rendered as written.
+ * those that start, after at most three spaces, with "[id]:". In blocks
+ * whose fences sit at the margin and pair cleanly, any such line qualifies;
+ * elsewhere only "[id]: " (with a space) does. Other code must be rendered
+ * as written.
  */
 
 - (NSString *)fencedCodeHTMLForMarkdown:(NSString *)markdown
