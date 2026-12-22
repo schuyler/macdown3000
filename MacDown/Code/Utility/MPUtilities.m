@@ -41,49 +41,6 @@ NSString *MPDataDirectory(NSString *relativePath)
     return [NSString pathWithComponents:@[MPDataRootDirectory(), relativePath]];
 }
 
-NSString *MPPathToDataFile(NSString *name, NSString *dirPath)
-{
-    return [NSString pathWithComponents:@[MPDataDirectory(dirPath),
-                                          name]];
-}
-
-NSArray *MPListEntriesForDirectory(
-    NSString *dirName, NSString *(^processor)(NSString *absolutePath))
-{
-    NSString *dirPath = MPDataDirectory(dirName);
-
-    NSError *error = nil;
-    NSFileManager *manager = [NSFileManager defaultManager];
-    NSArray *fileNames = [manager contentsOfDirectoryAtPath:dirPath
-                                                      error:&error];
-    if (error || !fileNames.count)
-        return @[];
-
-    NSMutableArray *items = [[NSMutableArray alloc] init];
-    for (NSString *fileName in fileNames)
-    {
-        NSString *item = [NSString pathWithComponents:@[dirPath, fileName]];
-        if (processor)
-            item = processor(item);
-        if (item)
-            [items addObject:item];
-    }
-    return [items copy];
-}
-
-NSString *(^MPFileNameHasExtensionProcessor(NSString *ext))(NSString *path)
-{
-    id block = ^(NSString *absPath) {
-        NSFileManager *manager = [NSFileManager defaultManager];
-        NSString *name = absPath.lastPathComponent;
-        NSString *processed = nil;
-        if ([name hasExtension:ext] && [manager fileExistsAtPath:absPath])
-            processed = name.stringByDeletingPathExtension;
-        return processed;
-    };
-    return block;
-}
-
 BOOL MPCharacterIsWhitespace(unichar character)
 {
     static NSCharacterSet *whitespaces = nil;
@@ -107,13 +64,13 @@ BOOL MPStringIsNewline(NSString *str)
     return MPCharacterIsNewline([str characterAtIndex:0]);
 }
 
-NSString *MPStylePathForNameInPaths(
-    NSString *name, NSString *userDataRoot, NSString *bundleResourceRoot)
+NSString *MPDataFilePathForNameInPaths(NSString *name, NSString *dirName, NSString *ext,
+                                       NSString *userDataRoot, NSString *bundleResourceRoot)
 {
     if (!name)
         return nil;
-    if (![name hasExtension:kMPStyleFileExtension])
-        name = [name stringByAppendingPathExtension:kMPStyleFileExtension];
+    if (![name hasExtension:ext])
+        name = [name stringByAppendingPathExtension:ext];
 
     NSFileManager *manager = [NSFileManager defaultManager];
 
@@ -121,7 +78,7 @@ NSString *MPStylePathForNameInPaths(
     if (userDataRoot)
     {
         userPath = [NSString pathWithComponents:@[
-            userDataRoot, kMPStylesDirectoryName, name]];
+            userDataRoot, dirName, name]];
         if ([manager fileExistsAtPath:userPath])
             return userPath;
     }
@@ -129,7 +86,7 @@ NSString *MPStylePathForNameInPaths(
     if (bundleResourceRoot)
     {
         NSString *bundlePath = [NSString pathWithComponents:@[
-            bundleResourceRoot, kMPStylesDirectoryName, name]];
+            bundleResourceRoot, dirName, name]];
         if ([manager fileExistsAtPath:bundlePath])
             return bundlePath;
     }
@@ -139,16 +96,16 @@ NSString *MPStylePathForNameInPaths(
 
 NSString *MPStylePathForName(NSString *name)
 {
-    return MPStylePathForNameInPaths(
-        name, MPDataDirectory(nil), [NSBundle mainBundle].resourcePath);
+    return MPDataFilePathForNameInPaths(
+        name, kMPStylesDirectoryName, kMPStyleFileExtension,
+        MPDataDirectory(nil), [NSBundle mainBundle].resourcePath);
 }
 
 NSString *MPThemePathForName(NSString *name)
 {
-    if (![name hasExtension:kMPThemeFileExtension])
-        name = [name stringByAppendingPathExtension:kMPThemeFileExtension];
-    NSString *path = MPPathToDataFile(name, kMPThemesDirectoryName);
-    return path;
+    return MPDataFilePathForNameInPaths(
+        name, kMPThemesDirectoryName, kMPThemeFileExtension,
+        MPDataDirectory(nil), [NSBundle mainBundle].resourcePath);
 }
 
 NSURL *MPHighlightingThemeURLForName(NSString *name)
@@ -380,43 +337,36 @@ NSArray *MPListHighlightingThemesInPaths(
     return [[names array] sortedArrayUsingSelector:@selector(compare:)];
 }
 
-static NSArray *MPListStylesheetFilesInDirectory(NSString *dirPath)
+static NSArray *MPListFilesWithExtensionInDirectory(NSString *dirPath, NSString *ext)
 {
     if (!dirPath.length)
         return @[];
     NSFileManager *manager = [NSFileManager defaultManager];
     NSArray *files = [manager contentsOfDirectoryAtPath:dirPath error:NULL];
-    if (!files.count)
-        return @[];
-    NSMutableArray *cssFiles = [NSMutableArray array];
+    NSMutableArray *matches = [NSMutableArray array];
     for (NSString *file in files)
     {
-        if ([file hasExtension:kMPStyleFileExtension])
-            [cssFiles addObject:file];
+        if ([file hasExtension:ext])
+            [matches addObject:file];
     }
-    return cssFiles;
+    return matches;
 }
 
-NSArray *MPListStylesheetsInPaths(
-    NSString *userDataRoot, NSString *bundleResourceRoot)
+NSArray *MPListDataFilesInPaths(NSString *dirName, NSString *ext,
+                                NSString *userDataRoot, NSString *bundleResourceRoot)
 {
-    NSString *bundleStylesDir = nil;
+    NSString *bundleDir = nil;
     if (bundleResourceRoot)
-        bundleStylesDir = [NSString pathWithComponents:@[
-            bundleResourceRoot, kMPStylesDirectoryName]];
+        bundleDir = [NSString pathWithComponents:@[bundleResourceRoot, dirName]];
 
-    NSString *userStylesDir = nil;
+    NSString *userDir = nil;
     if (userDataRoot)
-        userStylesDir = [NSString pathWithComponents:@[
-            userDataRoot, kMPStylesDirectoryName]];
+        userDir = [NSString pathWithComponents:@[userDataRoot, dirName]];
 
-    // Collect stylesheet names; user stylesheets shadow bundle stylesheets
     NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSet];
-
-    for (NSString *file in MPListStylesheetFilesInDirectory(bundleStylesDir))
+    for (NSString *file in MPListFilesWithExtensionInDirectory(bundleDir, ext))
         [names addObject:file.stringByDeletingPathExtension];
-
-    for (NSString *file in MPListStylesheetFilesInDirectory(userStylesDir))
+    for (NSString *file in MPListFilesWithExtensionInDirectory(userDir, ext))
         [names addObject:file.stringByDeletingPathExtension];
 
     return [[names array] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
@@ -541,21 +491,19 @@ NSDictionary *MPKnownStockStyleHashesByName(void)
     return hashesByName;
 }
 
-NSUInteger MPPruneStockStylesheetsInDirectory(
-    NSString *stylesDir, NSDictionary<NSString *, NSSet<NSString *> *> *stockHashesByName)
+NSUInteger MPPruneStockFilesInDirectory(
+    NSString *dir, NSDictionary<NSString *, NSSet<NSString *> *> *stockHashesByName)
 {
     NSFileManager *manager = [NSFileManager defaultManager];
-    NSArray *files = [manager contentsOfDirectoryAtPath:stylesDir error:NULL];
+    NSArray *files = [manager contentsOfDirectoryAtPath:dir error:NULL];
 
     NSUInteger count = 0;
     for (NSString *file in files)
     {
-        if (![file hasExtension:kMPStyleFileExtension])
-            continue;
         NSSet<NSString *> *stockHashes = stockHashesByName[file.lastPathComponent];
         if (!stockHashes)
             continue;
-        NSString *path = [stylesDir stringByAppendingPathComponent:file];
+        NSString *path = [dir stringByAppendingPathComponent:file];
         NSString *hash = MPContentHashOfFileAtPath(path);
         if (hash && [stockHashes containsObject:hash] &&
             [manager removeItemAtPath:path error:NULL])
@@ -566,25 +514,159 @@ NSUInteger MPPruneStockStylesheetsInDirectory(
     return count;
 }
 
-NSString *MPDataFilePathForNameInPaths(NSString *name, NSString *dirName, NSString *ext,
-                                       NSString *userDataRoot, NSString *bundleResourceRoot)
-{
-    return nil;
-}
-
-NSArray *MPListDataFilesInPaths(NSString *dirName, NSString *ext,
-                                NSString *userDataRoot, NSString *bundleResourceRoot)
-{
-    return nil;
-}
-
-NSUInteger MPPruneStockFilesInDirectory(
-    NSString *dir, NSDictionary<NSString *, NSSet<NSString *> *> *stockHashesByName)
-{
-    return MPPruneStockStylesheetsInDirectory(dir, stockHashesByName);
-}
-
+// FROZEN. SHA-256 of the raw bytes of every version of each bundled
+// MacDown/Resources/Themes/* file across every commit reachable from
+// origin/main, origin/3000.1.x, origin/dev/3000.1 and the v3000.* release tags
+// (the tags cover shipped builds whose release-branch commits never reached
+// main), grouped by the FILENAME (basename) the bytes were shipped under.
+// 36 filenames, 51 total (filename, hash) entries. Regenerate/verify under
+// bash (in zsh a loop variable named `path` clobbers PATH) with:
+//   { for r in origin/main origin/3000.1.x origin/dev/3000.1 $(git tag -l 'v3000.*'); \
+//       do git rev-list "$r"; done; } | sort -u \
+//   | while read c; do git ls-tree -r "$c" -- 'MacDown/Resources/Themes'; done \
+//   | awk -F'\t' '{split($1,a," "); print a[3] "\t" $2}' \
+//   | while IFS=$'\t' read oid p; do \
+//       base=$(basename "$p"); \
+//       hash=$(git cat-file blob "$oid" | shasum -a 256 | awk '{print $1}'); \
+//       printf '%s\t%s\n' "$base" "$hash"; \
+//     done | sort -u
+// The path is AFTER the tab in `git ls-tree` output; many theme filenames
+// contain spaces, so split on the tab (not on whitespace) before taking the
+// basename.
+// PITFALL: hash file CONTENT (git cat-file blob emits raw bytes, no header),
+// never the git blob OID / git hash-object (sha1 over "blob <len>\0"+content).
+// Do NOT extend when editing a bundled theme: new bundle bytes reach users via
+// the bundle fallback, not this list.
 NSDictionary *MPKnownStockThemeHashesByName(void)
 {
-    return nil;
+    static NSDictionary *hashesByName = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        hashesByName = @{
+            @"COMMUNITY-THEMES-LICENSE.txt": [NSSet setWithArray:@[
+                @"93ed69452d692d374d40174343150e7105d6a8222e7eb3af06550ddad04f0027",
+            ]],
+            @"Dracula+.style": [NSSet setWithArray:@[
+                @"8616add007a358c7a43ced0cc75d8628110ac4df276dbd0048234655c9d926f0",
+            ]],
+            @"Dracula.style": [NSSet setWithArray:@[
+                @"eec15ab73f706f871e035761039cee6b898404eedc10809712b46a79f00be563",
+            ]],
+            @"GitHub Dark Default+.style": [NSSet setWithArray:@[
+                @"1c871c959cdd2b32178de980ad180cd0f5cd1f629f11075449be10289f07d6ab",
+            ]],
+            @"GitHub Dark Default.style": [NSSet setWithArray:@[
+                @"7ddc20007c5b98703cc031461f7d68080d46a1c51c1f63596681f17ce84d381a",
+            ]],
+            @"Gruvbox Dark+.style": [NSSet setWithArray:@[
+                @"c82ab67a6e720c87727997d5ff290ea1c6e70305bcb5d80b01e319a85d367108",
+            ]],
+            @"Gruvbox Dark.style": [NSSet setWithArray:@[
+                @"d2a2722d0288d28766987137025bd52d65057ce8cc07c1bd446a850219a11482",
+            ]],
+            @"Gruvbox Light+.style": [NSSet setWithArray:@[
+                @"96554d5f50de6ff6216dbe876b9479923b6008e40ef4dc880500bea9d4b874b6",
+            ]],
+            @"Gruvbox Light.style": [NSSet setWithArray:@[
+                @"9f364d9b5e96a15cad2d4fb5da8b6fdca1f28c2ff1af20f1b7d43b5852a6d943",
+            ]],
+            @"Mou Fresh Air+.style": [NSSet setWithArray:@[
+                @"3e07b681f9e56bec4d1036b015877eec5fbd160049049895703bef292ceefa38",
+                @"9c7b5281bc5736ef43daa6a415dc9d875f72eb4d386f2631294372a138d7d21c",
+            ]],
+            @"Mou Fresh Air.style": [NSSet setWithArray:@[
+                @"769cc6393d4b8465314b833e1bfdd420ebc88850e1f648ffea11767b4780378f",
+                @"7cf14e22925608ef66e58f8e48bf1cc3640f3b1890631e4cc4ebeadd6dafed9e",
+            ]],
+            @"Mou Night+.style": [NSSet setWithArray:@[
+                @"29ac097ec816c3f6c315ede0b0aba97ee0175ff9f83d65e18bb05a2906b5650e",
+                @"39872c51d2972803efe27d7ea3114ce91c8718a07a3662c95b6a0ba65bed3f95",
+            ]],
+            @"Mou Night.style": [NSSet setWithArray:@[
+                @"3a7141f6ce52ba617d2da554efa0a77d02587789e80fb93bfa8642219f4171df",
+                @"5f07cfb769df3846bfe0aca3ab4305291580d0bdbb84e67574e3063587861017",
+            ]],
+            @"Mou Paper+.style": [NSSet setWithArray:@[
+                @"8d2350b0042a4fa4ebe889296db1c5f0b471b3115911f98ef34dfef4efa4dd7d",
+                @"df27e819d93eef4f42f116d04778ee72cbaefcf1c60401c42c29d568372608cc",
+            ]],
+            @"Mou Paper.style": [NSSet setWithArray:@[
+                @"28227900a310617c62593ae65581082dce83905ae366fc0f49ed0ec79cec5fd4",
+                @"f91490c350a951a55c5bc0530544f8de80309adab93fdadd8735cbee0ebc7c5b",
+            ]],
+            @"Night Owl+.style": [NSSet setWithArray:@[
+                @"067e454bbda7ccb9549634f09c9bbf630603fe35a584a78accf1886327798196",
+            ]],
+            @"Night Owl.style": [NSSet setWithArray:@[
+                @"9e512ee55ce8381e67535a6bf9d6cae8f7bf23c59139c1501f6cbb3393ed9fa5",
+            ]],
+            @"Nord+.style": [NSSet setWithArray:@[
+                @"032541b5e40497d9c785cc84f26aec8b7113d68ea03eb33cd2cff84a23871cf1",
+            ]],
+            @"Nord.style": [NSSet setWithArray:@[
+                @"14614c7b7dd1abe2bbd2ce558994629edeef87dffb72633620e254744d098027",
+            ]],
+            @"One Dark+.style": [NSSet setWithArray:@[
+                @"96614d94e791d221099f9af78f8871020d8397d081c49d2dbefc4bc446e612ae",
+            ]],
+            @"One Dark.style": [NSSet setWithArray:@[
+                @"52011c7bbb5d8a756c05df84732ef9ec6861bd88682527fdd0d1167d96b8d470",
+            ]],
+            @"One Light+.style": [NSSet setWithArray:@[
+                @"cb956f7a2126c5b7c37b9e154f1f14f5ff770b07b7be8c34ad55fa261189a858",
+            ]],
+            @"One Light.style": [NSSet setWithArray:@[
+                @"7bacaab134574d8041b32b4565eae2e24b7b5f98de721981bffc414cb8af677b",
+            ]],
+            @"Solarized (Dark)+.style": [NSSet setWithArray:@[
+                @"2fc489c15373f77d12ae28eb42b75bf4fa80ae0295d1957cee17f37d96cf432d",
+                @"be586af79701e88d4cb96be7998a872ea0de112aae855a96e35765e3d7fc3196",
+            ]],
+            @"Solarized (Dark).style": [NSSet setWithArray:@[
+                @"b087429dda9c25540a339485bde5632d5f1c5e8cacc438c3b256d69b36b67fae",
+                @"d69113f482bdbfa6b1d575a5d1e7ca3628a930c443aa9a856559bd9fb35e7248",
+            ]],
+            @"Solarized (Light)+.style": [NSSet setWithArray:@[
+                @"30751252517c8d159fbc8c30af5387199c96bdb5b86a817f0f9bfc07d52212a4",
+                @"807de1062aad78f56eb4c1a9155aa0c1387732ae1b1881853a70a3e3c8ab0964",
+            ]],
+            @"Solarized (Light).style": [NSSet setWithArray:@[
+                @"1e62c3734ef412f23a8ae4ccf8c509c55d069c644c0af94f849dd20bdcf42b50",
+                @"5d5ed023976fd319ae10532fe40c9d22d6faad6b3826dfe372846781d8f57d1c",
+            ]],
+            @"Tomorrow Blue.style": [NSSet setWithArray:@[
+                @"090ad9ac160ce57ab4133050be04050d36be35596f53a726b6b21aa346abd354",
+                @"c6c1143811f2f0ef438998e2595a4dcb6b1cec4c79c84c5d8bcd32b632ba1e66",
+            ]],
+            @"Tomorrow+.style": [NSSet setWithArray:@[
+                @"08cde05e7ed3255be21881924ddc8ccb66554e76e4e29e5eed2d5e17e079707b",
+                @"ed759e275d7a46f370fc00f315a49db90b5fb27ffe8f007560dbc6709e1c15c2",
+            ]],
+            @"Tomorrow.style": [NSSet setWithArray:@[
+                @"484219dc9b45ad3215bf3dfe1caeb29dc15948f9aae0663ef37b2292e4db4995",
+                @"75c8dc06b2f41fa2838478b8e4a8459668067e2a554937881ec6cbb9a90a33fe",
+            ]],
+            @"VS Code Dark Plus+.style": [NSSet setWithArray:@[
+                @"de019e14224d2fce12706eac17ae7081abf2dff328ad490f90415bcc006dbe2d",
+            ]],
+            @"VS Code Dark Plus.style": [NSSet setWithArray:@[
+                @"780dc40ccaa0ff9f1b3893ada30c2005ff6bba998eb6c49e91e8ff983a6dccd4",
+            ]],
+            @"Writer+.style": [NSSet setWithArray:@[
+                @"732b282bb9928f5ab0f9c4fb62ec70d9b1a4a87780be06d45d3addab68790012",
+                @"f23b609218f4e0b0491cec38e48293af0325b9e6aec79da60ee6a9cd277c3945",
+            ]],
+            @"Writer.style": [NSSet setWithArray:@[
+                @"1f9c437258f2716b2ff2d1385be05629a20b8b11056f1cd55395e411b96fa3ab",
+                @"4deb71d57e1bc79ae53132156946f891f02951a320a5205552966e4fcc458c10",
+            ]],
+            @"a11y Dark+.style": [NSSet setWithArray:@[
+                @"68938b1eb398c2d02cb3dd0dc7bedfbbaaad39c99e1ec8a676db21b0b9a109e3",
+            ]],
+            @"a11y Dark.style": [NSSet setWithArray:@[
+                @"be72bc8142ae251d7a8bc461d1a85d47bbbf42e10850f12ce38d225835c20aab",
+            ]],
+        };
+    });
+    return hashesByName;
 }

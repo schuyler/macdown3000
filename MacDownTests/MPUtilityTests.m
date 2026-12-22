@@ -440,7 +440,7 @@
                    @"Should be empty when no themes exist");
 }
 
-#pragma mark - MPStylePathForNameInPaths Tests
+#pragma mark - MPDataFilePathForNameInPaths Tests (styles)
 
 - (void)testStylePathForNameResolvesUserBundleAndCSSExtension
 {
@@ -457,17 +457,17 @@
     NSString *bundleShared = [bundleDir stringByAppendingPathComponent:@"GitHub.css"];
     [@"/* user */" writeToFile:userShared atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [@"/* bundle */" writeToFile:bundleShared atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    XCTAssertEqualObjects(MPStylePathForNameInPaths(@"GitHub", userRoot, bundleRoot),
+    XCTAssertEqualObjects(MPDataFilePathForNameInPaths(@"GitHub", kMPStylesDirectoryName, kMPStyleFileExtension, userRoot, bundleRoot),
                           userShared, @"User style should shadow same-named bundle style");
 
     // Bundle style is used as a fallback when absent from the user root.
     NSString *bundleOnly = [bundleDir stringByAppendingPathComponent:@"BundleOnly.css"];
     [@"/* bundle only */" writeToFile:bundleOnly atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    XCTAssertEqualObjects(MPStylePathForNameInPaths(@"BundleOnly", userRoot, bundleRoot),
+    XCTAssertEqualObjects(MPDataFilePathForNameInPaths(@"BundleOnly", kMPStylesDirectoryName, kMPStyleFileExtension, userRoot, bundleRoot),
                           bundleOnly, @"Should fall back to bundle when absent from user root");
 
     // A name without an extension gets ".css" appended.
-    NSString *result = MPStylePathForNameInPaths(@"GitHub", userRoot, bundleRoot);
+    NSString *result = MPDataFilePathForNameInPaths(@"GitHub", kMPStylesDirectoryName, kMPStyleFileExtension, userRoot, bundleRoot);
     XCTAssertTrue([result hasSuffix:@".css"],
                   @"Should append the .css extension, got: %@", result);
 }
@@ -481,10 +481,10 @@
     [[NSFileManager defaultManager] createDirectoryAtPath:bundleRoot
         withIntermediateDirectories:YES attributes:nil error:nil];
 
-    XCTAssertNil(MPStylePathForNameInPaths(nil, userRoot, bundleRoot),
+    XCTAssertNil(MPDataFilePathForNameInPaths(nil, kMPStylesDirectoryName, kMPStyleFileExtension, userRoot, bundleRoot),
                 @"A nil name should produce a nil result");
 
-    NSString *result = MPStylePathForNameInPaths(@"Nonexistent", userRoot, bundleRoot);
+    NSString *result = MPDataFilePathForNameInPaths(@"Nonexistent", kMPStylesDirectoryName, kMPStyleFileExtension, userRoot, bundleRoot);
     NSString *expected = [NSString pathWithComponents:@[
         userRoot, kMPStylesDirectoryName, @"Nonexistent.css"]];
     XCTAssertEqualObjects(result, expected,
@@ -492,7 +492,7 @@
                           @"when absent from both roots");
 }
 
-#pragma mark - MPListStylesheetsInPaths Tests
+#pragma mark - MPListDataFilesInPaths Tests (styles)
 
 - (void)testListStylesheetsUnionsDedupsAndFiltersByExtension
 {
@@ -517,7 +517,7 @@
     NSString *userRoot = [self.tempDir stringByAppendingPathComponent:@"user"];
     NSString *bundleRoot = [self.tempDir stringByAppendingPathComponent:@"bundle"];
 
-    NSArray *result = MPListStylesheetsInPaths(userRoot, bundleRoot);
+    NSArray *result = MPListDataFilesInPaths(kMPStylesDirectoryName, kMPStyleFileExtension, userRoot, bundleRoot);
     XCTAssertEqualObjects(result, (@[@"GitHub", @"MyStyle", @"Solarized"]),
         @"Should union distinct names, dedup names present in both roots, "
         @"strip .css, and ignore non-.css files, got: %@", result);
@@ -533,7 +533,7 @@
                          atomically:YES encoding:NSUTF8StringEncoding error:nil];
     NSString *bundleRoot = [self.tempDir stringByAppendingPathComponent:@"bundle"];
 
-    NSArray *result = MPListStylesheetsInPaths(nil, bundleRoot);
+    NSArray *result = MPListDataFilesInPaths(kMPStylesDirectoryName, kMPStyleFileExtension, nil, bundleRoot);
     NSArray *expected = [result sortedArrayUsingComparator:
         ^NSComparisonResult(NSString *a, NSString *b) {
             return [a localizedStandardCompare:b];
@@ -542,7 +542,7 @@
                           @"Result should be sorted via localizedStandardCompare: "
                           @"(e.g. Mango2 before Mango10)");
 
-    XCTAssertEqualObjects(MPListStylesheetsInPaths(nil, nil), @[],
+    XCTAssertEqualObjects(MPListDataFilesInPaths(kMPStylesDirectoryName, kMPStyleFileExtension, nil, nil), @[],
                           @"Should return an empty array for nil roots");
 }
 
@@ -580,7 +580,7 @@
     };
 
     NSUInteger deleted = MPPruneStockFilesInDirectory(stylesDir, hashesByName);
-    XCTAssertEqual(deleted, 1UL, @"Should report one deleted stylesheet");
+    XCTAssertEqual(deleted, 1UL, @"Should report one deleted file");
     XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:stockFile],
                    @"Matching stock file should be deleted");
 }
@@ -760,6 +760,8 @@
     XCTAssertEqual(total, 51UL,
                    @"Expected 51 known stock theme hashes, got %lu", (unsigned long)total);
 }
+
+#pragma mark - MPListHighlightingThemesInPaths Tests
 
 - (void)testListHighlightingThemesSortedAlphabetically
 {

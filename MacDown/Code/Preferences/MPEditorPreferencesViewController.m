@@ -67,11 +67,9 @@ NSString * const MPDidRequestEditorSetupNotificationKeyName =
     [self.themeSelect setEnabled:NO];
     [self.themeSelect removeAllItems];
 
-    NSArray *itemTitles = MPListEntriesForDirectory(
-        kMPThemesDirectoryName,
-        MPFileNameHasExtensionProcessor(kMPThemeFileExtension)
-    );
-    itemTitles = [itemTitles sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    NSArray *itemTitles = MPListDataFilesInPaths(
+        kMPThemesDirectoryName, kMPThemeFileExtension,
+        MPDataDirectory(nil), [NSBundle mainBundle].resourcePath);
 
     [self.themeSelect addItemWithTitle:@""];
     [self.themeSelect addItemsWithTitles:itemTitles];
@@ -136,6 +134,14 @@ NSString * const MPDidRequestEditorSetupNotificationKeyName =
         case 0:     // Reveal
         {
             NSString *dirPath = MPDataDirectory(kMPThemesDirectoryName);
+            NSFileManager *manager = [NSFileManager defaultManager];
+            if (![manager fileExistsAtPath:dirPath])
+            {
+                [manager createDirectoryAtPath:dirPath
+                   withIntermediateDirectories:YES
+                                    attributes:nil
+                                         error:nil];
+            }
             NSURL *url = [NSURL fileURLWithPath:dirPath];
             NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
             [workspace activateFileViewerSelectingURLs:@[url]];

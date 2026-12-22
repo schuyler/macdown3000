@@ -376,34 +376,10 @@ NS_INLINE void treat()
            withIntermediateDirectories:YES attributes:nil error:NULL];
     }
 
-    MPPruneStockStylesheetsInDirectory(MPDataDirectory(kMPStylesDirectoryName),
-                                        MPKnownStockStyleHashesByName());
-
-    NSBundle *bundle = [NSBundle mainBundle];
-    for (NSString *key in @[kMPThemesDirectoryName])
-    {
-        NSURL *dirSource = [bundle URLForResource:key withExtension:@""];
-        NSURL *dirTarget = [NSURL fileURLWithPath:MPDataDirectory(key)];
-
-        // If the directory doesn't exist, just copy the whole thing.
-        if (![manager fileExistsAtPath:dirTarget.path])
-        {
-            [manager copyItemAtURL:dirSource toURL:dirTarget error:NULL];
-            continue;
-        }
-
-        // Check for existence of each file and copy if it's not there.
-        NSArray *contents = [manager contentsOfDirectoryAtURL:dirSource
-                                   includingPropertiesForKeys:nil options:0
-                                                        error:NULL];
-        for (NSURL *fileSource in contents)
-        {
-            NSString *name = fileSource.lastPathComponent;
-            NSURL *fileTarget = [dirTarget URLByAppendingPathComponent:name];
-            if (![manager fileExistsAtPath:fileTarget.path])
-                [manager copyItemAtURL:fileSource toURL:fileTarget error:NULL];
-        }
-    }
+    MPPruneStockFilesInDirectory(MPDataDirectory(kMPStylesDirectoryName),
+                                 MPKnownStockStyleHashesByName());
+    MPPruneStockFilesInDirectory(MPDataDirectory(kMPThemesDirectoryName),
+                                 MPKnownStockThemeHashesByName());
 }
 
 - (NSURL *)commandQueueDirectory

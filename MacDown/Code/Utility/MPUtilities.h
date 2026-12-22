@@ -14,14 +14,6 @@ extern NSString * const kMPThemesDirectoryName;
 extern NSString * const kMPThemeFileExtension;
 
 NSString *MPDataDirectory(NSString *relativePath);
-NSString *MPPathToDataFile(NSString *name, NSString *dirPath);
-
-NSArray *MPListEntriesForDirectory(
-    NSString *dirName, NSString *(^processor)(NSString *absolutePath)
-);
-
-// Block factory for MPListEntriesForDirectory
-NSString *(^MPFileNameHasExtensionProcessor(NSString *ext))(NSString *path);
 
 BOOL MPCharacterIsWhitespace(unichar character);
 BOOL MPCharacterIsNewline(unichar character);
@@ -45,11 +37,8 @@ NSURL *MPHighlightingThemeURLForNameInPaths(
 NSArray *MPListHighlightingThemesInPaths(
     NSString *userDataRoot, NSString *bundleResourceRoot);
 
-NSString     *MPStylePathForNameInPaths(NSString *name, NSString *userDataRoot, NSString *bundleResourceRoot);
-NSArray      *MPListStylesheetsInPaths(NSString *userDataRoot, NSString *bundleResourceRoot);
 NSString     *MPContentHashOfFileAtPath(NSString *path);
 NSDictionary *MPKnownStockStyleHashesByName(void);
-NSUInteger    MPPruneStockStylesheetsInDirectory(NSString *stylesDir, NSDictionary *stockHashesByName);
 
 NSString     *MPDataFilePathForNameInPaths(NSString *name, NSString *dirName, NSString *ext,
                                            NSString *userDataRoot, NSString *bundleResourceRoot);
