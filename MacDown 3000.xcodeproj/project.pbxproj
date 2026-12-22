@@ -14,6 +14,7 @@
 		0A33AF1E979F50E868FEE7DC /* libPods-MacDownCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = F2375876A05ADEB6544CB4EB /* libPods-MacDownCore.a */; };
 		0F6EFB9168CB2E074C8EEE64 /* MPFolderWatcher.m in Sources */ = {isa = PBXBuildFile; fileRef = 5ED6745ED95492186AF6E844 /* MPFolderWatcher.m */; };
 		1457815B1A710E4C40F07FCA /* MPPaneToggleTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 5E44CF1BD72E49A99DA6A4C1 /* MPPaneToggleTests.m */; };
+		17451DFE9450210A6D7A4F50 /* MPThemeRuleTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 041E35CB7B8C2A65574A9F8D /* MPThemeRuleTests.m */; };
 		1882ADC14E60D20538509FCA /* MPSidebarSplitView.m in Sources */ = {isa = PBXBuildFile; fileRef = 9B004FFBE8014E25420887FD /* MPSidebarSplitView.m */; };
 		197TESTS0B00000000197RSTB /* MPRendererStateTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 197TESTS0F00000000197RSTF /* MPRendererStateTests.m */; };
 		1F002A23195B3DAE008B8D93 /* MPRenderer.m in Sources */ = {isa = PBXBuildFile; fileRef = 1F002A22195B3DAE008B8D93 /* MPRenderer.m */; };
@@ -280,6 +281,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		041E35CB7B8C2A65574A9F8D /* MPThemeRuleTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MPThemeRuleTests.m; sourceTree = "<group>"; };
 		0925B76B06FC62100372111F /* MPFolderSidebarViewController.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; name = MPFolderSidebarViewController.h; path = MacDown/Code/Sidebar/MPFolderSidebarViewController.h; sourceTree = "<group>"; };
 		0AA947C490F49EE01830E163 /* MPDocumentWorkspaceTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MPDocumentWorkspaceTests.m; sourceTree = "<group>"; };
 		0D0EC0DE9FEA22F962083921 /* Pods-MacDownTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MacDownTests.release.xcconfig"; path = "Pods/Target Support Files/Pods-MacDownTests/Pods-MacDownTests.release.xcconfig"; sourceTree = "<group>"; };
@@ -1221,6 +1223,7 @@
 				4C695901868F7E76EAB0EBA6 /* MPMainControllerFolderTests.m */,
 				D17D80F3F55A027304992DED /* MPMainControllerMenuTests.m */,
 				A43A8201B48EF79E36F0FC8A /* MPDocumentDisposal.m */,
+				041E35CB7B8C2A65574A9F8D /* MPThemeRuleTests.m */,
 			);
 			path = MacDownTests;
 			sourceTree = "<group>";
@@ -2007,6 +2010,7 @@
 				8F6598F79605DBA110909D3E /* MPMainControllerFolderTests.m in Sources */,
 				AD8A942CA7FEA4BD27C18A0E /* MPMainControllerMenuTests.m in Sources */,
 				BBF52A0B85B2FDE5B0A50275 /* MPDocumentDisposal.m in Sources */,
+				17451DFE9450210A6D7A4F50 /* MPThemeRuleTests.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
