@@ -3465,11 +3465,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
                              caretLocation:(NSUInteger *)outCaretLocation
 {
     static NSString *const fence = @"```";
-    if (content == nil)
-        content = @"";
-    NSUInteger length = content.length;
-    NSUInteger location = MIN(selectedRange.location, length);
-    NSRange range = NSMakeRange(location, MIN(selectedRange.length, length - location));
+    NSRange range = selectedRange;
 
     NSString *body = @"";
     if (range.length > 0)
@@ -3518,7 +3514,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     [self.editor scrollRangeToVisible:self.editor.selectedRange];
 }
 
-- (IBAction)insertTable:(id)sender
+- (IBAction)insertMarkdownTable:(id)sender
 {
     [self.editor commitMarkedText];
     NSRange replacementRange = NSMakeRange(0, 0);

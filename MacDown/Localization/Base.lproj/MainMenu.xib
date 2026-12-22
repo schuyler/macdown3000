@@ -606,7 +606,7 @@
                             <menuItem title="Insert Table" id="13x-A5-EcZ">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
-                                    <action selector="insertTable:" target="-1" id="XaP-kB-dXn"/>
+                                    <action selector="insertMarkdownTable:" target="-1" id="XaP-kB-dXn"/>
                                     <binding destination="eq0-c4-vgQ" name="hidden" keyPath="self.preferences.extensionTables" id="cA9-Hf-Y92">
                                         <dictionary key="options">
                                             <string key="NSValueTransformerName">NSNegateBoolean</string>

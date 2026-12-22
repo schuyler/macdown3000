@@ -965,7 +965,7 @@
         @"code":           @"toggleInlineCode:",
         @"link":           @"toggleLink:",
         @"image":          @"toggleImage:",
-        @"table":          @"insertTable:",
+        @"table":          @"insertMarkdownTable:",
         @"copy-html":      @"copyHtml:",
         @"comment":        @"toggleComment:",
         @"highlight":      @"toggleHighlight:",

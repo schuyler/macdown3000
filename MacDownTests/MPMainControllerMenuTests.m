@@ -74,9 +74,12 @@ static NSArray<NSDocument *> *MPDetachOpenHelpDocuments(void)
     NSMenu *formatMenu = [self submenuContainingAction:NSSelectorFromString(@"toggleStrong:")];
     XCTAssertNotNil(formatMenu);
     NSMenuItem *item = [self itemInMenu:formatMenu
-                             withAction:NSSelectorFromString(@"insertTable:")];
+                             withAction:NSSelectorFromString(@"insertMarkdownTable:")];
     XCTAssertNotNil(item, @"Format menu should have an Insert Table item");
     XCTAssertNil(item.target, @"Insert Table should target the responder chain");
+    XCTAssertFalse([NSTextView instancesRespondToSelector:item.action],
+                   @"the editor must not swallow the action before the document");
+    XCTAssertTrue([MPDocument instancesRespondToSelector:item.action]);
 }
 
 - (void)testFormatMenuHasInsertCodeBlock
@@ -87,6 +90,9 @@ static NSArray<NSDocument *> *MPDetachOpenHelpDocuments(void)
                              withAction:NSSelectorFromString(@"insertCodeBlock:")];
     XCTAssertNotNil(item, @"Format menu should have an Insert Code Block item");
     XCTAssertNil(item.target, @"Insert Code Block should target the responder chain");
+    XCTAssertFalse([NSTextView instancesRespondToSelector:item.action],
+                   @"the editor must not swallow the action before the document");
+    XCTAssertTrue([MPDocument instancesRespondToSelector:item.action]);
 }
 
 - (void)testFileMenuHasOpenFolderRightAfterOpen
