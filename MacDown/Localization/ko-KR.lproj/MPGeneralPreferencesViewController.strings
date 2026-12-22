@@ -31,3 +31,24 @@
 
 /* Class = "NSButtonCell"; title = "Auto-save and auto-reload documents"; ObjectID = "aSv-Bc-cel"; */
 "aSv-Bc-cel.title" = "문서 자동 저장 및 자동 다시 읽기";
+
+/* Class = "NSBox"; title = "Appearance"; ObjectID = "Apr-Bx-Ap1"; */
+"Apr-Bx-Ap1.title" = "화면 모드";
+
+/* Class = "NSTextFieldCell"; title = "Appearance:"; ObjectID = "Apr-Lc-Cl4"; */
+"Apr-Lc-Cl4.title" = "화면 모드:";
+
+/* Class = "NSMenuItem"; title = "System"; ObjectID = "Apr-It-Sy8"; */
+"Apr-It-Sy8.title" = "시스템";
+
+/* Class = "NSMenuItem"; title = "Light"; ObjectID = "Apr-It-Lg9"; */
+"Apr-It-Lg9.title" = "라이트";
+
+/* Class = "NSMenuItem"; title = "Dark"; ObjectID = "Apr-It-Dk0"; */
+"Apr-It-Dk0.title" = "다크";
+
+/* Class = "NSPopUpButtonCell"; title = "System"; ObjectID = "Apr-Pc-Cl6"; */
+"Apr-Pc-Cl6.title" = "시스템";
+
+/* Class = "NSButtonCell"; title = "Use separate themes for light and dark appearance"; ObjectID = "Apr-Cc-Ce2"; */
+"Apr-Cc-Ce2.title" = "라이트 및 다크 모드에 별도의 테마 사용";

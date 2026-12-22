@@ -61,17 +61,7 @@ NS_INLINE NSString *MPPrismDefaultThemeName()
     NSString *title = sender.selectedItem.title;
 
     // Special case: the first (empty) item. No stylesheets will be used.
-    NSString *styleName = title.length ? title : nil;
-    if (self.preferences.appearanceThemesFollowSystem)
-    {
-        [self.preferences setHtmlStyleName:styleName
-                         forDarkAppearance:
-            self.preferences.usesDarkSystemAppearance];
-    }
-    else
-    {
-        self.preferences.htmlStyleName = styleName;
-    }
+    self.preferences.effectiveHtmlStyleName = title.length ? title : nil;
 }
 
 - (IBAction)changeHighlightingTheme:(NSPopUpButton *)sender

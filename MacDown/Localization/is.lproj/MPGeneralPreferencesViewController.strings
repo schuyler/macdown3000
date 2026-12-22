@@ -31,3 +31,24 @@
 
 /* Class = "NSButtonCell"; title = "Auto-save and auto-reload documents"; ObjectID = "aSv-Bc-cel"; */
 "aSv-Bc-cel.title" = "Vista og endurhlaða skjöl sjálfkrafa";
+
+/* Class = "NSBox"; title = "Appearance"; ObjectID = "Apr-Bx-Ap1"; */
+"Apr-Bx-Ap1.title" = "Útlit";
+
+/* Class = "NSTextFieldCell"; title = "Appearance:"; ObjectID = "Apr-Lc-Cl4"; */
+"Apr-Lc-Cl4.title" = "Útlit:";
+
+/* Class = "NSMenuItem"; title = "System"; ObjectID = "Apr-It-Sy8"; */
+"Apr-It-Sy8.title" = "Kerfi";
+
+/* Class = "NSMenuItem"; title = "Light"; ObjectID = "Apr-It-Lg9"; */
+"Apr-It-Lg9.title" = "Ljóst";
+
+/* Class = "NSMenuItem"; title = "Dark"; ObjectID = "Apr-It-Dk0"; */
+"Apr-It-Dk0.title" = "Dökkt";
+
+/* Class = "NSPopUpButtonCell"; title = "System"; ObjectID = "Apr-Pc-Cl6"; */
+"Apr-Pc-Cl6.title" = "Kerfi";
+
+/* Class = "NSButtonCell"; title = "Use separate themes for light and dark appearance"; ObjectID = "Apr-Cc-Ce2"; */
+"Apr-Cc-Ce2.title" = "Nota aðskilin þemu fyrir ljóst og dökkt útlit";

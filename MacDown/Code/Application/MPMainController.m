@@ -24,9 +24,6 @@
 
 
 static NSString * const kMPTreatLastSeenStampKey = @"treatLastSeenStamp";
-static NSString * const kMPViewMenuTitle = @"View";
-static NSString * const kMPFollowSystemAppearanceMenuItemTitle =
-    @"Follow System Appearance";
 
 
 NS_INLINE BOOL MPUpdaterDisabled(void)
@@ -147,7 +144,7 @@ NS_INLINE void treat()
 }
 
 
-@interface MPMainController () <SPUUpdaterDelegate, NSMenuItemValidation>
+@interface MPMainController () <SPUUpdaterDelegate>
 @property (readonly) NSWindowController *preferencesWindowController;
 @property (readonly) NSURL *commandQueueDirectory;
 @property (readonly) NSString *commandPreferencesSuiteName;
@@ -171,13 +168,17 @@ NS_INLINE void treat()
 
 @synthesize preferencesWindowController = _preferencesWindowController;
 
+- (void)applicationWillFinishLaunching:(NSNotification *)notification
+{
+    NSApp.appearance = self.preferences.applicationAppearance;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
 {
     [[NSAppleEventManager sharedAppleEventManager]
         setEventHandler:self
             andSelector:@selector(openUrlSchemeAppleEvent:withReplyEvent:)
           forEventClass:kInternetEventClass andEventID:kAEGetURL];
-    [self installAppearanceThemeMenuItem];
 
     // Deferred start (D2/D5): never start the updater in a test process --
     // startUpdater schedules timers, may show the update-permission consent
@@ -288,29 +289,13 @@ NS_INLINE void treat()
     [[NSWorkspace sharedWorkspace] openURL:url];
 }
 
-- (IBAction)toggleAppearanceThemesFollowSystem:(id)sender
-{
-    MPPreferences *preferences = self.preferences;
-    preferences.appearanceThemesFollowSystem =
-        !preferences.appearanceThemesFollowSystem;
-}
-
-
 - (IBAction)checkForUpdates:(id)sender
 {
     [self.updaterController checkForUpdates:sender];
 }
 
-#pragma mark - NSMenuItemValidation
-
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem
 {
-    if (menuItem.action == @selector(toggleAppearanceThemesFollowSystem:))
-    {
-        menuItem.state = self.preferences.appearanceThemesFollowSystem ?
-            NSControlStateValueOn : NSControlStateValueOff;
-        return YES;
-    }
     if (menuItem.action == @selector(checkForUpdates:))
         return self.updaterController.updater.canCheckForUpdates;
     // Intentional blanket YES: preserves the always-enabled behavior of this
@@ -400,28 +385,6 @@ NS_INLINE void treat()
                                  MPKnownStockStyleHashesByName());
     MPPruneStockFilesInDirectory(MPDataDirectory(kMPThemesDirectoryName),
                                  MPKnownStockThemeHashesByName());
-}
-
-- (void)installAppearanceThemeMenuItem
-{
-    NSMenuItem *viewItem = [NSApp.mainMenu itemWithTitle:kMPViewMenuTitle];
-    NSMenu *viewMenu = viewItem.submenu;
-    if (!viewMenu)
-        return;
-
-    SEL action = @selector(toggleAppearanceThemesFollowSystem:);
-    for (NSMenuItem *item in viewMenu.itemArray)
-    {
-        if (item.action == action)
-            return;
-    }
-
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *item =
-        [[NSMenuItem alloc] initWithTitle:kMPFollowSystemAppearanceMenuItemTitle
-                                   action:action keyEquivalent:@""];
-    item.target = self;
-    [viewMenu addItem:item];
 }
 
 - (NSURL *)commandQueueDirectory

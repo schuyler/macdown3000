@@ -32,7 +32,7 @@ static CGFloat    const kMPDefaultEditorVerticalInset = 30.0;
 static CGFloat    const kMPDefaultEditorLineSpacing = 3.0;
 static BOOL       const kMPDefaultEditorSyncScrolling = YES;
 static NSString * const kMPDefaultEditorThemeName = @"Tomorrow+";
-static NSString * const kMPDefaultEditorDarkThemeName = @"Mou Night+";
+static NSString * const kMPDefaultEditorDarkThemeName = @"GitHub Dark Default+";
 static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
 
@@ -304,8 +304,8 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
 @dynamic editorSyncScrolling;
 @dynamic editorSmartHome;
 @dynamic editorStyleName;
-@dynamic appearanceThemesFollowSystem;
-@dynamic editorLightStyleName;
+@dynamic appAppearance;
+@dynamic themesFollowAppearance;
 @dynamic editorDarkStyleName;
 @dynamic editorHorizontalInset;
 @dynamic editorVerticalInset;
@@ -327,7 +327,6 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
 
 @dynamic htmlTemplateName;
 @dynamic htmlStyleName;
-@dynamic htmlLightStyleName;
 @dynamic htmlDarkStyleName;
 @dynamic htmlDetectFrontMatter;
 @dynamic htmlTaskList;
@@ -388,67 +387,54 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
     }
 }
 
-- (BOOL)usesDarkSystemAppearance
+- (NSAppearance *)applicationAppearance
 {
-    NSAppearance *appearance = NSApp.effectiveAppearance;
-    if (!appearance)
-        appearance = [NSAppearance currentAppearance];
+    switch (self.appAppearance)
+    {
+        case MPAppAppearanceLight:
+            return [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        case MPAppAppearanceDark:
+            return [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        default:
+            return nil;
+    }
+}
 
-    NSString *match = [appearance bestMatchFromAppearancesWithNames:
+- (BOOL)themesUseDarkHalf
+{
+    if (!self.themesFollowAppearance)
+        return NO;
+    NSString *match = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:
         @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
     return [match isEqualToString:NSAppearanceNameDarkAqua];
 }
 
-- (NSString *)editorStyleNameForDarkAppearance:(BOOL)darkAppearance
-{
-    if (!self.appearanceThemesFollowSystem)
-        return self.editorStyleName;
-
-    NSString *styleName =
-        darkAppearance ? self.editorDarkStyleName : self.editorLightStyleName;
-    return styleName.length ? styleName : self.editorStyleName;
-}
-
-- (NSString *)htmlStyleNameForDarkAppearance:(BOOL)darkAppearance
-{
-    if (!self.appearanceThemesFollowSystem)
-        return self.htmlStyleName;
-
-    NSString *styleName =
-        darkAppearance ? self.htmlDarkStyleName : self.htmlLightStyleName;
-    return styleName.length ? styleName : self.htmlStyleName;
-}
-
-- (void)setEditorStyleName:(NSString *)styleName
-         forDarkAppearance:(BOOL)darkAppearance
-{
-    if (darkAppearance)
-        self.editorDarkStyleName = styleName;
-    else
-        self.editorLightStyleName = styleName;
-    self.editorStyleName = styleName;
-}
-
-- (void)setHtmlStyleName:(NSString *)styleName
-       forDarkAppearance:(BOOL)darkAppearance
-{
-    if (darkAppearance)
-        self.htmlDarkStyleName = styleName;
-    else
-        self.htmlLightStyleName = styleName;
-    self.htmlStyleName = styleName;
-}
-
 - (NSString *)effectiveEditorStyleName
 {
-    return [self editorStyleNameForDarkAppearance:
-        [self usesDarkSystemAppearance]];
+    return [self themesUseDarkHalf] ? self.editorDarkStyleName
+                                    : self.editorStyleName;
+}
+
+- (void)setEffectiveEditorStyleName:(NSString *)styleName
+{
+    if ([self themesUseDarkHalf])
+        self.editorDarkStyleName = styleName;
+    else
+        self.editorStyleName = styleName;
 }
 
 - (NSString *)effectiveHtmlStyleName
 {
-    return [self htmlStyleNameForDarkAppearance:
-        [self usesDarkSystemAppearance]];
+    return [self themesUseDarkHalf] ? self.htmlDarkStyleName
+                                    : self.htmlStyleName;
+}
+
+- (void)setEffectiveHtmlStyleName:(NSString *)styleName
+{
+    if ([self themesUseDarkHalf])
+        self.htmlDarkStyleName = styleName;
+    else
+        self.htmlStyleName = styleName;
 }
 
 #pragma mark - Private
@@ -552,14 +538,6 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
         self.extensionStrikethough = YES;
     if (![defaults objectForKey:@"editorAutoSave"])
         self.editorAutoSave = YES;
-    if (![defaults objectForKey:@"editorLightStyleName"])
-        self.editorLightStyleName = self.editorStyleName ?: kMPDefaultEditorThemeName;
-    if (![defaults objectForKey:@"editorDarkStyleName"])
-        self.editorDarkStyleName = kMPDefaultEditorDarkThemeName;
-    if (![defaults objectForKey:@"htmlLightStyleName"])
-        self.htmlLightStyleName = self.htmlStyleName ?: kMPDefaultHtmlStyleName;
-    if (![defaults objectForKey:@"htmlDarkStyleName"])
-        self.htmlDarkStyleName = kMPDefaultHtmlDarkStyleName;
     if (![defaults objectForKey:@"htmlHideHorizontalRules"])
         self.htmlHideHorizontalRules = NO;
 
@@ -588,6 +566,7 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
  * - Version 4: Clear stale split view autosave (Issue #309)
  * - Version 5: Auto-save preference default
  * - Version 6: Document zoom level default (100%)
+ * - Version 7: Dark editor theme and preview style defaults
  */
 - (NSInteger)effectiveMigrationVersion
 {
@@ -626,7 +605,7 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
  */
 - (void)applyPreferencesMigrations
 {
-    static NSInteger const kMPCurrentMigrationVersion = 6;
+    static NSInteger const kMPCurrentMigrationVersion = 7;
     NSUserDefaults *defaults = self.userDefaults;
 
     NSInteger currentVersion = [self effectiveMigrationVersion];
@@ -704,6 +683,17 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
     {
         if ([self mayApplyMigrationDefaultForKey:@"documentZoomLevel"])
             self.documentZoomLevel = 1.0;
+    }
+
+    // Migration Version 7: Dark halves of the light/dark theme pairs
+    // Migrations also run on fresh installs, so no fresh-install default is
+    // needed. Seeding on every launch would undo a deliberate blank choice.
+    if (currentVersion < 7)
+    {
+        if ([self mayApplyMigrationDefaultForKey:@"editorDarkStyleName"])
+            self.editorDarkStyleName = kMPDefaultEditorDarkThemeName;
+        if ([self mayApplyMigrationDefaultForKey:@"htmlDarkStyleName"])
+            self.htmlDarkStyleName = kMPDefaultHtmlDarkStyleName;
     }
 
     // Update to current version

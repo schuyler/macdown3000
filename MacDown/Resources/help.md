@@ -290,7 +290,7 @@ This is where I keep preferences relating to how I render and style the parsed m
 
 ### CSS
 
-You can choose different css files for me to use to render your html. You can even customize or add your own custom css files.
+You can choose different css files for me to use to render your html. You can even customize or add your own custom css files. If ***Use separate themes for light and dark appearance*** is on in the [General pane](#general-pane), the file you pick here is the one for the current appearance.
 
 ### Syntax Highlighting
 
@@ -348,6 +348,8 @@ This is where I keep preferences related to application behavior.
 
 The General Preferences Pane allows you to tell me how you want me to behave. For example, do you want me to make sure there is a document open when I launch? You can also tell me if I should constantly update the preview window as you type, or wait for you to hit `command-R` instead. Maybe you prefer your editor window on the right? Or to see the word-count as you type. This is also the place to tell me if you are interested in pre-releases of me, or just want to stick to better-tested official releases.  
 
+The ***Appearance*** setting makes my menus, windows, and controls Light, Dark, or follow macOS (System), whatever macOS itself is set to. Turn on ***Use separate themes for light and dark appearance*** and I keep two editor themes and two preview CSS files: one for Light, one for Dark. I use the pair that matches my current appearance, and switch when it changes. When you pick a theme or CSS file in the Editor or Rendering pane, it is the one for the appearance I'm in right now; to set the other one, change the Appearance setting (or macOS) and pick again. With the checkbox off, there is just the one theme and one CSS file.
+
 ## <a name="editor-pane"></a>The Editor Preference Pane
 
 This is where I keep preferences related to the behavior and styling of the editing window.
@@ -355,7 +357,7 @@ This is where I keep preferences related to the behavior and styling of the edit
 
 ### Styling
 
-My editor provides syntax highlighting. You can edit the base font and the coloring/sizing theme. I provided some default themes (courtesy of [Mou](http://mouapp.com)’s creator, Chen Luo) if you don’t know where to start.
+My editor provides syntax highlighting. You can edit the base font and the coloring/sizing theme. I provided some default themes (courtesy of [Mou](http://mouapp.com)’s creator, Chen Luo) if you don’t know where to start. If ***Use separate themes for light and dark appearance*** is on in the [General pane](#general-pane), the theme you pick here is the one for the current appearance.
 
 You can also add your own themes if you want to! Just click the ***Reveal*** button and put them in the `Themes` folder it shows you. Remember to use the correct file extension (`.style`), though. I’m picky about that. To change one of my themes, copy it from `MacDown 3000.app/Contents/Resources/Themes` into that folder and edit the copy: a theme there takes the place of mine with the same name.
 

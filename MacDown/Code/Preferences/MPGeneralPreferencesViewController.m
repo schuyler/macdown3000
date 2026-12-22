@@ -38,6 +38,11 @@
 
 #pragma mark - IBAction
 
+- (IBAction)changeAppAppearance:(NSPopUpButton *)sender
+{
+    NSApp.appearance = self.preferences.applicationAppearance;
+}
+
 - (IBAction)updateWordCounterVisibility:(id)sender
 {
     if (sender == self.autoRenderingToggle)

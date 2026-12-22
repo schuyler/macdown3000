@@ -12,6 +12,13 @@
 extern NSString * const MPDidDetectFreshInstallationNotification;
 
 
+typedef NS_ENUM(NSInteger, MPAppAppearance) {
+    MPAppAppearanceSystem = 0,
+    MPAppAppearanceLight  = 1,
+    MPAppAppearanceDark   = 2,
+};
+
+
 @interface MPPreferences : PAPreferences
 
 @property (assign) NSString *firstVersionInstalled;
@@ -43,8 +50,8 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 @property (assign) BOOL editorSyncScrolling;
 @property (assign) BOOL editorSmartHome;
 @property (assign) NSString *editorStyleName;
-@property (assign) BOOL appearanceThemesFollowSystem;
-@property (assign) NSString *editorLightStyleName;
+@property (assign) NSInteger appAppearance;
+@property (assign) BOOL themesFollowAppearance;
 @property (assign) NSString *editorDarkStyleName;
 @property (assign) CGFloat editorHorizontalInset;
 @property (assign) CGFloat editorVerticalInset;
@@ -66,7 +73,6 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 
 @property (assign) NSString *htmlTemplateName;
 @property (assign) NSString *htmlStyleName;
-@property (assign) NSString *htmlLightStyleName;
 @property (assign) NSString *htmlDarkStyleName;
 @property (assign) BOOL htmlDetectFrontMatter;
 @property (assign) BOOL htmlTaskList;
@@ -88,17 +94,15 @@ extern NSString * const MPDidDetectFreshInstallationNotification;
 @property (readonly) CGFloat editorBaseFontSize;
 @property (nonatomic, assign) NSFont *editorBaseFont;
 @property (readonly) NSString *editorUnorderedListMarker;
-@property (readonly) NSString *effectiveEditorStyleName;
-@property (readonly) NSString *effectiveHtmlStyleName;
+// The theme and style names for the app's effective appearance when
+// themesFollowAppearance is on, else editorStyleName / htmlStyleName. Setting
+// writes the half that getting reads.
+@property (assign) NSString *effectiveEditorStyleName;
+@property (assign) NSString *effectiveHtmlStyleName;
+// nil for System.
+@property (readonly) NSAppearance *applicationAppearance;
 
 - (instancetype)init;
-- (BOOL)usesDarkSystemAppearance;
-- (NSString *)editorStyleNameForDarkAppearance:(BOOL)darkAppearance;
-- (NSString *)htmlStyleNameForDarkAppearance:(BOOL)darkAppearance;
-- (void)setEditorStyleName:(NSString *)styleName
-         forDarkAppearance:(BOOL)darkAppearance;
-- (void)setHtmlStyleName:(NSString *)styleName
-       forDarkAppearance:(BOOL)darkAppearance;
 
 @end
 

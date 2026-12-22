@@ -62,8 +62,6 @@ static NSData *MPDocumentContentFingerprint(NSData *data)
 }
 
 static NSString * const kMPDefaultAutosaveName = @"Untitled";
-static NSString * const kMPAppleInterfaceThemeChangedNotification =
-    @"AppleInterfaceThemeChangedNotification";
 
 // Issue #543: Window over which vnode write notifications for the document's
 // own file are collapsed into a single reload decision. External editors
@@ -185,8 +183,7 @@ NS_INLINE NSSet *MPEditorPreferencesToObserve()
             @"editorHorizontalInset", @"editorVerticalInset",
             @"editorWidthLimited", @"editorMaximumWidth", @"editorLineSpacing",
             @"editorOnRight", @"editorStyleName", @"editorShowWordCount",
-            @"appearanceThemesFollowSystem", @"editorLightStyleName",
-            @"editorDarkStyleName",
+            @"themesFollowAppearance", @"editorDarkStyleName",
             @"editorScrollsPastEnd", @"editorShowsInvisibleCharacters",
             @"htmlMathJax", @"htmlMathJaxInlineDollar",
             @"documentZoomLevel", nil
@@ -996,9 +993,6 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     [center addObserver:self selector:@selector(previewBoundsDidChange:)
                    name:NSViewBoundsDidChangeNotification
                  object:self.preview.enclosingScrollView.contentView];
-    [[NSDistributedNotificationCenter defaultCenter]
-        addObserver:self selector:@selector(applicationAppearanceDidChange:)
-               name:kMPAppleInterfaceThemeChangedNotification object:nil];
 
     self.needsToUnregister = YES;
 
@@ -1063,6 +1057,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         [defaults addObserver:self forKeyPath:key
                       options:NSKeyValueObservingOptionNew context:NULL];
     }
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance"
+               options:NSKeyValueObservingOptionNew context:NULL];
 }
 
 // Fix #4: Extracted from -close (see -registerSharedPreferenceObservers).
@@ -1071,6 +1067,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     for (NSString *key in MPEditorPreferencesToObserve())
         [defaults removeObserver:self forKeyPath:key];
+    [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"];
 }
 
 // Issue #543: A reload can shorten the file out from under the caret, so both
@@ -1484,7 +1481,6 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         }
 
         [[NSNotificationCenter defaultCenter] removeObserver:self];
-        [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
 
         [self unregisterSharedPreferenceObservers];
         for (NSString *key in MPEditorKeysToObserve())
@@ -2973,15 +2969,6 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     [self render:nil];
 }
 
-- (void)applicationAppearanceDidChange:(NSNotification *)notification
-{
-    if (!self.preferences.appearanceThemesFollowSystem)
-        return;
-
-    [self setupEditor:nil];
-    [self.renderer renderIfPreferencesChanged];
-}
-
 - (void)previewBoundsDidChange:(NSNotification *)notification
 {
     // Issue #342: Only trigger reverse sync when the user is explicitly scrolling
@@ -3011,6 +2998,14 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         NSString *preferenceKey = MPEditorPreferenceKeyWithValueKey(keyPath);
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         [defaults setObject:value forKey:preferenceKey];
+    }
+    else if (object == NSApp)
+    {
+        if (!self.preferences.themesFollowAppearance)
+            return;
+        if (self.highlighter.isActive)
+            [self setupEditor:@"editorStyleName"];
+        [self.renderer renderIfPreferencesChanged];
     }
     else if (object == [NSUserDefaults standardUserDefaults])
     {
@@ -3617,7 +3612,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     // MPRenderer.render), which the WebView has not cached. This is the same
     // trick used for edited local images (issue #110), and it also forces a
     // refresh even when no file-watcher change event preceded the reload.
-    NSString *stylePath = MPStylePathForName(self.preferences.htmlStyleName);
+    NSString *stylePath = MPStylePathForName(self.preferences.effectiveHtmlStyleName);
     if (stylePath)
         [self.renderer bumpTimestampForResourcePath:stylePath];
     NSString *themePath =
@@ -3815,8 +3810,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
     if (!changedKey || [changedKey isEqualToString:@"editorBaseFontInfo"]
             || [changedKey isEqualToString:@"editorStyleName"]
-            || [changedKey isEqualToString:@"appearanceThemesFollowSystem"]
-            || [changedKey isEqualToString:@"editorLightStyleName"]
+            || [changedKey isEqualToString:@"themesFollowAppearance"]
             || [changedKey isEqualToString:@"editorDarkStyleName"]
             || [changedKey isEqualToString:@"editorLineSpacing"])
     {
@@ -3834,9 +3828,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
             [self.highlighter applyStylesFromStylesheet:themeString
                                        withErrorHandler:
                 ^(NSArray *errorMessages) {
-                    [self.preferences setEditorStyleName:nil
-                                       forDarkAppearance:
-                        self.preferences.usesDarkSystemAppearance];
+                    self.preferences.effectiveEditorStyleName = nil;
                 }];
         }
 

@@ -31,3 +31,24 @@
 
 /* Class = "NSButtonCell"; title = "Auto-save and auto-reload documents"; ObjectID = "aSv-Bc-cel"; */
 "aSv-Bc-cel.title" = "दस्तावेज़ स्वचालित रूप से सहेजें और पुनः लोड करें";
+
+/* Class = "NSBox"; title = "Appearance"; ObjectID = "Apr-Bx-Ap1"; */
+"Apr-Bx-Ap1.title" = "दिखावट";
+
+/* Class = "NSTextFieldCell"; title = "Appearance:"; ObjectID = "Apr-Lc-Cl4"; */
+"Apr-Lc-Cl4.title" = "दिखावट:";
+
+/* Class = "NSMenuItem"; title = "System"; ObjectID = "Apr-It-Sy8"; */
+"Apr-It-Sy8.title" = "सिस्टम";
+
+/* Class = "NSMenuItem"; title = "Light"; ObjectID = "Apr-It-Lg9"; */
+"Apr-It-Lg9.title" = "हल्का";
+
+/* Class = "NSMenuItem"; title = "Dark"; ObjectID = "Apr-It-Dk0"; */
+"Apr-It-Dk0.title" = "गहरा";
+
+/* Class = "NSPopUpButtonCell"; title = "System"; ObjectID = "Apr-Pc-Cl6"; */
+"Apr-Pc-Cl6.title" = "सिस्टम";
+
+/* Class = "NSButtonCell"; title = "Use separate themes for light and dark appearance"; ObjectID = "Apr-Cc-Ce2"; */
+"Apr-Cc-Ce2.title" = "हल्के और गहरे रूप के लिए अलग थीम का उपयोग करें";

@@ -121,17 +121,7 @@ NSString * const MPDidRequestEditorSetupNotificationKeyName =
     NSString *title = sender.selectedItem.title;
 
     // Special case: the first (empty) item. No stylesheets will be used.
-    NSString *styleName = title.length ? title : nil;
-    if (self.preferences.appearanceThemesFollowSystem)
-    {
-        [self.preferences setEditorStyleName:styleName
-                           forDarkAppearance:
-            self.preferences.usesDarkSystemAppearance];
-    }
-    else
-    {
-        self.preferences.editorStyleName = styleName;
-    }
+    self.preferences.effectiveEditorStyleName = title.length ? title : nil;
 }
 
 - (IBAction)invokeStylesheetFunction:(NSSegmentedControl *)sender
