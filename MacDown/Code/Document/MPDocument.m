@@ -2533,7 +2533,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
                 // Issue #325 / Commit 8 (gap 9): Set up MathJax completion callback to
                 // update header locations after typesetting, which may change document height.
-                // This overwrites the "End" listener of the page's full load. That
+                // This replaces the page's listener; the replacement carries the
+                // full load's "End" handler too. That
                 // load has at least finished parsing: before the first load
                 // completes renders reload the page, and while a later full
                 // load is still parsing they wait for it.
