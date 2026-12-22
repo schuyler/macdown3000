@@ -438,6 +438,9 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
 @property (nonatomic) BOOL externalChangePromptVisible;
 @property (nonatomic) NSTimeInterval externalChangeCoalesceInterval;
 @property (nonatomic, copy) void (^externalChangePromptPresenter)(void (^)(BOOL));
+// Tests substitute this to observe the reload-failure explanation without
+// presenting a sheet.
+@property (nonatomic, copy) void (^externalChangeReloadFailurePresenter)(NSError *explanation);
 
 // Issue #543: The scroll restore in -reloadFromLoadedString is deferred to a
 // later main-queue turn, so a second reload can start before the first's
@@ -5547,6 +5550,32 @@ to link outside that scope.", \
     [self presentExternalChangeAlertWithCompletion:completion];
 }
 
+- (void)presentReloadFailureForReadError:(NSError *)readError
+{
+    NSDictionary *info = @{
+        NSLocalizedDescriptionKey: [NSString stringWithFormat:
+            NSLocalizedString(@"MacDown couldn’t reload “%@”.",
+                              @"External change reload failure title"),
+            self.fileURL.lastPathComponent],
+        NSLocalizedRecoverySuggestionErrorKey: NSLocalizedString(
+            @"Another application saved it in a text encoding other than UTF-8. The window still shows the text from before that change.",
+            @"External change reload failure explanation"),
+    };
+    NSError *explanation = [NSError errorWithDomain:readError.domain
+                                               code:readError.code
+                                           userInfo:info];
+    if (self.externalChangeReloadFailurePresenter)
+    {
+        self.externalChangeReloadFailurePresenter(explanation);
+        return;
+    }
+    [self presentError:explanation
+        modalForWindow:self.windowForSheet
+              delegate:nil
+    didPresentSelector:NULL
+           contextInfo:NULL];
+}
+
 - (void)presentExternalChangeAlertWithCompletion:(void (^)(BOOL shouldReload))completion
 {
     // A process with no window has nobody to answer a prompt, so a modal session
@@ -5588,7 +5617,10 @@ to link outside that scope.", \
     // Read the new content
     NSString *previousText = [self.markdown copy];
     if (![self readFromData:data ofType:self.fileType error:&error])
+    {
+        [self presentReloadFailureForReadError:error];
         return;
+    }
 
     // Update fileModificationDate to reflect the reloaded content
     if (attrs[NSFileModificationDate])

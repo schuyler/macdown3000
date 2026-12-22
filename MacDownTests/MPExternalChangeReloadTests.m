@@ -28,6 +28,7 @@
 @property (nonatomic) NSTimeInterval externalChangeCoalesceInterval;
 @property (nonatomic) NSUInteger externalReloadScrollGeneration;
 @property (nonatomic, copy) void (^externalChangePromptPresenter)(void (^)(BOOL));
+@property (nonatomic, copy) void (^externalChangeReloadFailurePresenter)(NSError *);
 @property (strong) MPRenderer *renderer;
 @property (strong) HGMarkdownHighlighter *highlighter;
 @property (weak) MPEditorView *editor;
@@ -945,8 +946,13 @@
 // with a modification date after the one the document last saw.
 - (void)replaceFileOf:(MPDocument *)doc withContents:(NSString *)contents
 {
-    [contents writeToURL:doc.fileURL atomically:YES
-                encoding:NSUTF8StringEncoding error:NULL];
+    [self replaceFileOf:doc
+               withData:[contents dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
+- (void)replaceFileOf:(MPDocument *)doc withData:(NSData *)data
+{
+    [data writeToURL:doc.fileURL options:NSDataWritingAtomic error:NULL];
     NSDate *later = [doc.fileModificationDate dateByAddingTimeInterval:5.0];
     [[NSFileManager defaultManager]
         setAttributes:@{NSFileModificationDate: later}
@@ -1135,6 +1141,96 @@
                           @"Undoing it must give back the reloaded text");
     XCTAssertFalse(doc.undoManager.canUndo,
                    @"Nothing from before the reload may remain to undo");
+}
+
+
+#pragma mark - Reload Failure (Issue #716)
+
+// "Café\n" in Latin-1: 0xE9 is not valid UTF-8, so the reload cannot decode it.
+- (NSData *)latin1Data
+{
+    const unsigned char bytes[] = {'C', 'a', 'f', 0xE9, '\n'};
+    return [NSData dataWithBytes:bytes length:sizeof bytes];
+}
+
+// A clean document whose file is rewritten in another encoding must explain why
+// it did not reload, and must reload normally once the file is valid again.
+- (void)testNonUTF8ExternalChangeToCleanDocumentIsExplained
+{
+    MPDocument *doc = [self openDocumentWithContents:@"Original\n"];
+
+    __block NSUInteger promptCount = 0;
+    doc.externalChangePromptPresenter = ^(void (^completion)(BOOL)) {
+        promptCount++;
+        completion(NO);
+    };
+    __block NSUInteger failureCount = 0;
+    __block NSError *explanation = nil;
+    doc.externalChangeReloadFailurePresenter = ^(NSError *error) {
+        failureCount++;
+        explanation = error;
+    };
+
+    [self replaceFileOf:doc withData:[self latin1Data]];
+    [doc processExternalFileChange];
+
+    XCTAssertEqual(promptCount, 0u, @"A clean document is not prompted");
+    XCTAssertEqual(failureCount, 1u,
+                   @"A reload that cannot decode the file must be explained");
+    XCTAssertEqual(explanation.code, NSFileReadInapplicableStringEncodingError,
+                   @"The explanation is the encoding failure");
+    XCTAssertTrue([explanation.localizedDescription
+                      containsString:doc.fileURL.lastPathComponent],
+                  @"The explanation names the file");
+    XCTAssertGreaterThan(explanation.localizedRecoverySuggestion.length, 0u,
+                         @"The explanation says why");
+    XCTAssertEqualObjects(doc.editor.string, @"Original\n",
+                          @"The editor keeps the text from before the change");
+    XCTAssertFalse(doc.isDocumentEdited);
+
+    [self replaceFileOf:doc withContents:@"Updated\n"];
+    [doc processExternalFileChange];
+
+    XCTAssertEqualObjects(doc.editor.string, @"Updated\n",
+                          @"A later valid change reloads as usual");
+    XCTAssertEqual(failureCount, 1u,
+                   @"A successful reload is not explained");
+}
+
+// Answering Discard to the keep/discard prompt for a file that cannot be
+// decoded explains the failure and leaves the user's edits alone.
+- (void)testNonUTF8ExternalChangeAfterDiscardIsExplainedAndKeepsEdits
+{
+    MPDocument *doc = [self openDocumentWithContents:@"Original\n"];
+    [self type:@"ABC" at:0 in:doc];
+    NSString *typed = doc.editor.string;
+    [doc updateChangeCount:NSChangeDone];
+    XCTAssertTrue(doc.isDocumentEdited, @"Precondition: the document is dirty");
+
+    __block NSUInteger promptCount = 0;
+    doc.externalChangePromptPresenter = ^(void (^completion)(BOOL)) {
+        promptCount++;
+        completion(YES);
+    };
+    __block NSUInteger failureCount = 0;
+    __block NSError *explanation = nil;
+    doc.externalChangeReloadFailurePresenter = ^(NSError *error) {
+        failureCount++;
+        explanation = error;
+    };
+
+    [self replaceFileOf:doc withData:[self latin1Data]];
+    [doc processExternalFileChange];
+
+    XCTAssertEqual(promptCount, 1u, @"A dirty document is prompted");
+    XCTAssertEqual(failureCount, 1u,
+                   @"Discarding into an undecodable file must be explained");
+    XCTAssertEqual(explanation.code, NSFileReadInapplicableStringEncodingError,
+                   @"The explanation is the encoding failure");
+    XCTAssertEqualObjects(doc.editor.string, typed,
+                          @"The user's typed text survives the failed reload");
+    XCTAssertTrue(doc.isDocumentEdited);
+    [doc updateChangeCount:NSChangeCleared];
 }
 
 @end

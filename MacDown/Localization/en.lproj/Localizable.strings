@@ -43,3 +43,5 @@
 "This file has been changed by another application. Do you want to discard your changes?" = "This file has been changed by another application. Do you want to discard your changes?";
 "Discard" = "Discard";
 "Keep" = "Keep";
+"MacDown couldn’t reload “%@”." = "MacDown couldn’t reload “%@”.";
+"Another application saved it in a text encoding other than UTF-8. The window still shows the text from before that change." = "Another application saved it in a text encoding other than UTF-8. The window still shows the text from before that change.";
