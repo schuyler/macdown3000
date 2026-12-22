@@ -101,8 +101,10 @@
     if ([document respondsToSelector:@selector(insertCodeBlock:)])
         [document insertCodeBlock:nil];
     [undoManager endUndoGrouping];
-    XCTAssertNotEqualObjects(editor.string, original,
-                             @"the command should have changed the text");
+    XCTAssertEqualObjects(editor.string, @"aaa\n\n```\nbbb\n```\n\nccc",
+                          @"the command should wrap the line in a padded fence");
+    XCTAssertEqual(editor.selectedRange.location, 8u);
+    XCTAssertEqual(editor.selectedRange.length, 0u);
 
     [undoManager undo];
     XCTAssertEqualObjects(editor.string, original);
