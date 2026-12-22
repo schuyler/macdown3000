@@ -16,8 +16,9 @@ MacDown derives the highlighting menu title by removing `prism-` and `.css`
 and capitalizing the filename.
 
 The files use the existing bundle resource lookup. User files with the same
-names continue to override bundled resources. Nothing is installed into or
-removed from Application Support. The upstream installer and converter are
+names continue to override bundled resources. Nothing is installed into
+Application Support; an unmodified stock copy found there is removed at
+launch. The upstream installer and converter are
 not shipped or executed. Both application and Quick Look build resources
 consume the same tracked Prism overlay.
 

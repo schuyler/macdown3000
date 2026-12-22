@@ -357,7 +357,7 @@ This is where I keep preferences related to the behavior and styling of the edit
 
 My editor provides syntax highlighting. You can edit the base font and the coloring/sizing theme. I provided some default themes (courtesy of [Mou](http://mouapp.com)’s creator, Chen Luo) if you don’t know where to start.
 
-You can also add your own themes if you want to! Just click the ***Reveal*** button and put them in the folder it opens. Remember to use the correct file extension (`.style`), though. I’m picky about that. To change one of my themes, copy it from `MacDown 3000.app/Contents/Resources/Themes` into that folder and edit the copy: a theme there takes the place of mine with the same name.
+You can also add your own themes if you want to! Just click the ***Reveal*** button and put them in the `Themes` folder it shows you. Remember to use the correct file extension (`.style`), though. I’m picky about that. To change one of my themes, copy it from `MacDown 3000.app/Contents/Resources/Themes` into that folder and edit the copy: a theme there takes the place of mine with the same name.
 
 I offer auto-completion and other functions to ease your editing experience. If you don't like it, however, you can turn them off.
 
