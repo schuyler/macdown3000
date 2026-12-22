@@ -25,6 +25,7 @@
 @property (weak) WebView *preview;
 @property (unsafe_unretained) NSTextView *editor;
 - (void)performAfterRender:(void (^)(void))handler;
+- (void)invalidateStyleCaches;
 - (void)webView:(WebView *)sender didFinishLoadForFrame:(WebFrame *)frame;
 - (NSURLRequest *)webView:(WebView *)sender resource:(id)identifier
           willSendRequest:(NSURLRequest *)request
@@ -68,6 +69,46 @@
         return [NSURLRequest requestWithURL:missing];
     }
     return request;
+}
+
+@end
+
+
+#pragma mark - Slow Image Protocol
+
+// Answers requests for file:///mp-hang/image.png with a response and no data,
+// ever, so a page that includes the image never finishes loading. The page's
+// Content-Security-Policy admits images only from data:, file:, http: and
+// https:, and http(s) is redirected by the test document, so the image is a
+// file URL.
+@interface MPHangingImageProtocol : NSURLProtocol
+@end
+
+@implementation MPHangingImageProtocol
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request
+{
+    return [request.URL.path isEqualToString:@"/mp-hang/image.png"];
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request
+{
+    return request;
+}
+
+- (void)startLoading
+{
+    NSURLResponse *response =
+        [[NSURLResponse alloc] initWithURL:self.request.URL
+                                  MIMEType:@"image/png"
+                     expectedContentLength:100000
+                          textEncodingName:nil];
+    [self.client URLProtocol:self didReceiveResponse:response
+          cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+}
+
+- (void)stopLoading
+{
 }
 
 @end
@@ -744,6 +785,44 @@
     [self.document webView:preview didFinishLoadForFrame:preview.mainFrame];
     XCTAssertEqual(self.handlerInvocationCount, 1,
                    @"the main frame finishing should run the handlers");
+}
+
+/**
+ * A full reload (after the styles change) held up by an image that never
+ * arrives must not freeze the preview: the next edit still shows (#765).
+ */
+- (void)testTypingShowsWhileAFullReloadIsHeldUpByASlowImage
+{
+    [NSURLProtocol registerClass:[MPHangingImageProtocol class]];
+    [self addTeardownBlock:^{
+        [NSURLProtocol unregisterClass:[MPHangingImageProtocol class]];
+        [self.document.preview stopLoading:nil];
+    }];
+    XCTSkipUnless([self loadWindowShowing:@"first" mathJaxMissing:NO],
+                  @"no document window can be loaded here");
+    WebView *preview = self.document.preview;
+
+    [self.document invalidateStyleCaches];
+    self.document.editor.string = @"second ![](file:///mp-hang/image.png)";
+    [self.document render:nil];
+    BOOL stuck = MPRunLoopUntil(10.0, ^BOOL{
+        return preview.loading
+            && [[self previewStringFromScript:
+                    @"String(!!document.body && document.body.innerHTML"
+                    @".indexOf('second')>=0)"] isEqualToString:@"true"];
+    });
+    XCTAssertTrue(stuck, @"the full reload should show the text and still be "
+                         @"loading, held up by the image");
+
+    self.document.editor.string = @"third ![](file:///mp-hang/image.png)";
+    [self.document render:nil];
+    BOOL shown = MPRunLoopUntil(3.0, ^BOOL{
+        return [[self previewStringFromScript:
+                    @"String(!!document.body && document.body.innerHTML"
+                    @".indexOf('third')>=0)"] isEqualToString:@"true"];
+    });
+    XCTAssertTrue(shown, @"the preview must show typing while a full reload "
+                         @"is held up by a slow image (#765)");
 }
 
 @end
