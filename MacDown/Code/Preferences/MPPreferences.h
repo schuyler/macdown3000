@@ -62,6 +62,7 @@ typedef NS_ENUM(NSInteger, MPAppAppearance) {
 @property (assign) BOOL editorStartInPreviewMode;
 @property (assign) BOOL editorShowWordCount;
 @property (assign) NSInteger editorWordCountType;
+@property (assign) NSInteger editorSelectionWordCountType;
 @property (assign) BOOL editorAutoSave;
 @property (assign) BOOL editorScrollsPastEnd;
 @property (assign) BOOL editorEnsuresNewlineAtEndOfFile;

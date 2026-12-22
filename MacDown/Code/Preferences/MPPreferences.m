@@ -316,6 +316,7 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
 @dynamic editorStartInPreviewMode;
 @dynamic editorShowWordCount;
 @dynamic editorWordCountType;
+@dynamic editorSelectionWordCountType;
 @dynamic editorAutoSave;
 @dynamic editorScrollsPastEnd;
 @dynamic editorEnsuresNewlineAtEndOfFile;
@@ -540,6 +541,8 @@ static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
         self.editorAutoSave = YES;
     if (![defaults objectForKey:@"htmlHideHorizontalRules"])
         self.htmlHideHorizontalRules = NO;
+    if (![defaults objectForKey:@"editorSelectionWordCountType"])
+        self.editorSelectionWordCountType = self.editorWordCountType;
 
     // Defensive default for document zoom level. Migration v6 also handles
     // this, but this branch protects against any path that bypasses the
