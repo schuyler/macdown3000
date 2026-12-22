@@ -246,6 +246,8 @@ You can align cell contents with syntax like this:
 
 The left- and right-most pipes (`|`) are only aesthetic, and can be omitted. The spaces don’t matter, either. Alignment depends solely on `:` marks.
 
+The Format menu’s **Insert Table** command, like the toolbar’s Table button, inserts a blank three-column table.
+
 #### <a name="fenced-code-block">Fenced Code Block</a>
 
 This is a fenced code block:
@@ -253,6 +255,8 @@ This is a fenced code block:
 ```python
 print('Hello world!')
 ```
+
+**Format › Insert Code Block** wraps the selected lines in a fence, or inserts an empty one with the cursor ready for a language ID.
 
 You can also use waves (`~`) instead of back ticks (`` ` ``):
 

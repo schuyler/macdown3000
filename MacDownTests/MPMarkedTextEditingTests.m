@@ -119,7 +119,7 @@ static NSArray<NSString *> *MPMarkedTextCommands(void)
              @"convertToH6:", @"convertToParagraph:",
              @"toggleUnorderedList:", @"toggleOrderedList:",
              @"toggleBlockquote:", @"indent:", @"unindent:",
-             @"insertTable:", @"insertNewParagraph:", @"paste:"];
+             @"insertMarkdownTable:", @"insertNewParagraph:", @"paste:"];
 }
 
 /** What would handle `action` were `window` key: its first responder and
@@ -251,7 +251,7 @@ static NSArray<NSPasteboardItem *> *MPMarkedTextCopyItems(NSPasteboard *board)
         [editor unmarkText];
     SEL selector = NSSelectorFromString(action);
     // Insert Table is a toolbar item, which sends it to the document.
-    id target = [action isEqualToString:@"insertTable:"]
+    id target = [action isEqualToString:@"insertMarkdownTable:"]
         ? document : MPMarkedTextTarget(window, selector);
     id expected = [action isEqualToString:@"paste:"] ? editor : document;
     XCTAssertEqual(target, expected, @"%@ reaches its handler", action);
@@ -350,7 +350,7 @@ static NSArray<NSPasteboardItem *> *MPMarkedTextCopyItems(NSPasteboard *board)
 - (void)testUndoMatchesCommittedComposition
 {
     NSArray *actions = @[@"toggleStrong:", @"toggleUnorderedList:",
-                         @"convertToH2:", @"indent:", @"insertTable:",
+                         @"convertToH2:", @"indent:", @"insertMarkdownTable:",
                          @"insertNewParagraph:", @"paste:"];
     for (NSArray *composition in MPMarkedTextCompositions())
     {

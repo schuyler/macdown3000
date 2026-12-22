@@ -29,7 +29,7 @@
 - (void)splitViewDidResizeSubviews:(NSNotification *)notification;
 - (IBAction)toggleEditorPane:(id)sender;
 - (IBAction)togglePreviewPane:(id)sender;
-- (IBAction)insertTable:(id)sender;
+- (IBAction)insertMarkdownTable:(id)sender;
 - (void)applyEditorStartInPreviewModePreference;
 - (void)setupEditor:(NSString *)changedKey;
 - (void)setSplitViewDividerLocation:(CGFloat)ratio;
@@ -1135,7 +1135,7 @@
     [self typeText:@" typed"];
     editor.selectedRange = NSMakeRange(editor.string.length, 0);
     [undoManager beginUndoGrouping];
-    [document insertTable:nil];
+    [document insertMarkdownTable:nil];
     [undoManager endUndoGrouping];
     NSString *withTable = [editor.string copy];
     XCTAssertTrue([withTable hasPrefix:@"Before typed"]

@@ -372,3 +372,9 @@
 
 /* Class = "NSMenuItem"; title = "MacDown 3000 on GitHub"; ObjectID = "pLw-9G-hNv"; */
 "pLw-9G-hNv.title" = "MacDown 3000 GitHubis";
+
+/* Class = "NSMenuItem"; title = "Insert Table"; ObjectID = "13x-A5-EcZ"; */
+"13x-A5-EcZ.title" = "Lisa tabel";
+
+/* Class = "NSMenuItem"; title = "Insert Code Block"; ObjectID = "u7L-8g-glT"; */
+"u7L-8g-glT.title" = "Lisa koodiplokk";
