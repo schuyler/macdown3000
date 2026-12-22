@@ -145,6 +145,7 @@ static NSArray<NSNumber *> *MPToolbarDocumentZoomLevels(void)
         [self toolbarItemWithIdentifier:@"comment" label:NSLocalizedString(@"Comment", @"Comment toolbar button") icon:@"ToolbarIconComment" action:@selector(toggleComment:)],
         [self toolbarItemWithIdentifier:@"highlight" label:NSLocalizedString(@"Highlight", @"Highlight toolbar button") icon:@"ToolbarIconHighlight" action:@selector(toggleHighlight:)],
         [self toolbarItemWithIdentifier:@"strikethrough" label:NSLocalizedString(@"Strikethrough", @"Strikethrough toolbar button") icon:@"ToolbarIconStrikethrough" action:@selector(toggleStrikethrough:)],
+        [self toolbarItemWithIdentifier:@"code-block" label:NSLocalizedString(@"Code Block", @"Code block toolbar button") icon:@"curlybraces" action:@selector(insertCodeBlock:)],
         [self toolbarItemDropDownWithIdentifier:@"layout" label:NSLocalizedString(@"Layout", @"Layout toolbar button") icon:@"ToolbarIconEditorAndPreview" menuItems:
             @[
               toggleEditorMenuItem, togglePreviewMenuItem
@@ -318,7 +319,8 @@ static NSArray<NSNumber *> *MPToolbarDocumentZoomLevels(void)
         // exclude some toolbar items from the default toolbar
         if ([itemIdentifier  isEqual: @"comment"]
             || [itemIdentifier  isEqual: @"highlight"]
-            || [itemIdentifier  isEqual: @"strikethrough"]) {
+            || [itemIdentifier  isEqual: @"strikethrough"]
+            || [itemIdentifier  isEqual: @"code-block"]) {
             // do nothing here
         }else {
             [defaultItemIdentifiers addObject:itemIdentifier];
@@ -433,7 +435,9 @@ static NSArray<NSNumber *> *MPToolbarDocumentZoomLevels(void)
     toolbarItem.paletteLabel = label;
     toolbarItem.toolTip = label;
 
-    NSImage *itemImage = [NSImage imageNamed:iconImageName];
+    NSImage *itemImage = [NSImage imageNamed:iconImageName]
+        ?: [NSImage imageWithSystemSymbolName:iconImageName
+                     accessibilityDescription:label];
     [itemImage setTemplate:YES];
     [itemImage setSize:CGSizeMake(19, 19)];
     NSButton *itemButton = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, itemWidth, 27)];
