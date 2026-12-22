@@ -381,11 +381,8 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     NSUInteger prefixLength = prefix.length;
     NSMutableArray *modLines = [NSMutableArray arrayWithCapacity:lines.count];
 
-    __block NSUInteger totalShift = 0;
     [lines enumerateObjectsUsingBlock:^(id obj, NSUInteger index, BOOL *stop) {
         NSString *line = obj;
-        if (line.length)
-            totalShift += prefixLength;
         if (!isMarked)
             line = [prefix stringByAppendingString:line];
         else
@@ -401,10 +398,7 @@ static NSString * const kMPBlockquoteLinePattern = @"^((?:\\> ?)+).*$";
     if (!isMarked)
     {
         selectedRange.location += prefixLength;
-        if (selectedRange.length + totalShift >= prefixLength)
-            selectedRange.length += totalShift - prefixLength;
-        else    // Underflow.
-            selectedRange.length = 0;
+        selectedRange.length += (lines.count - 1) * prefixLength;
     }
     else
     {
