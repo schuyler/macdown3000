@@ -168,6 +168,11 @@ NS_INLINE void treat()
 
 @synthesize preferencesWindowController = _preferencesWindowController;
 
+- (void)applicationWillFinishLaunching:(NSNotification *)notification
+{
+    NSApp.appearance = self.preferences.applicationAppearance;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
 {
     [[NSAppleEventManager sharedAppleEventManager]

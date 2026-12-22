@@ -30,3 +30,24 @@
 
 /* Class = "NSButtonCell"; title = "Auto-save and auto-reload documents"; ObjectID = "aSv-Bc-cel"; */
 "aSv-Bc-cel.title" = "Tallenna ja lataa dokumentit uudelleen automaattisesti";
+
+/* Class = "NSBox"; title = "Appearance"; ObjectID = "Apr-Bx-Ap1"; */
+"Apr-Bx-Ap1.title" = "Ulkoasu";
+
+/* Class = "NSTextFieldCell"; title = "Appearance:"; ObjectID = "Apr-Lc-Cl4"; */
+"Apr-Lc-Cl4.title" = "Ulkoasu:";
+
+/* Class = "NSMenuItem"; title = "System"; ObjectID = "Apr-It-Sy8"; */
+"Apr-It-Sy8.title" = "Järjestelmä";
+
+/* Class = "NSMenuItem"; title = "Light"; ObjectID = "Apr-It-Lg9"; */
+"Apr-It-Lg9.title" = "Vaalea";
+
+/* Class = "NSMenuItem"; title = "Dark"; ObjectID = "Apr-It-Dk0"; */
+"Apr-It-Dk0.title" = "Tumma";
+
+/* Class = "NSPopUpButtonCell"; title = "System"; ObjectID = "Apr-Pc-Cl6"; */
+"Apr-Pc-Cl6.title" = "Järjestelmä";
+
+/* Class = "NSButtonCell"; title = "Use separate themes for light and dark appearance"; ObjectID = "Apr-Cc-Ce2"; */
+"Apr-Cc-Ce2.title" = "Käytä erillisiä teemoja vaalealle ja tummalle ulkoasulle";

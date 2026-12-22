@@ -183,6 +183,7 @@ NS_INLINE NSSet *MPEditorPreferencesToObserve()
             @"editorHorizontalInset", @"editorVerticalInset",
             @"editorWidthLimited", @"editorMaximumWidth", @"editorLineSpacing",
             @"editorOnRight", @"editorStyleName", @"editorShowWordCount",
+            @"themesFollowAppearance", @"editorDarkStyleName",
             @"editorScrollsPastEnd", @"editorShowsInvisibleCharacters",
             @"htmlMathJax", @"htmlMathJaxInlineDollar",
             @"documentZoomLevel", nil
@@ -1056,6 +1057,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         [defaults addObserver:self forKeyPath:key
                       options:NSKeyValueObservingOptionNew context:NULL];
     }
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance"
+               options:NSKeyValueObservingOptionNew context:NULL];
 }
 
 // Fix #4: Extracted from -close (see -registerSharedPreferenceObservers).
@@ -1064,6 +1067,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     for (NSString *key in MPEditorPreferencesToObserve())
         [defaults removeObserver:self forKeyPath:key];
+    [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"];
 }
 
 // Issue #543: A reload can shorten the file out from under the caret, so both
@@ -2368,7 +2372,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
 - (NSString *)rendererStyleName:(MPRenderer *)renderer
 {
-    return self.preferences.htmlStyleName;
+    return self.preferences.effectiveHtmlStyleName;
 }
 
 - (BOOL)rendererDetectsFrontMatter:(MPRenderer *)renderer
@@ -2995,6 +2999,14 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         [defaults setObject:value forKey:preferenceKey];
     }
+    else if (object == NSApp)
+    {
+        if (!self.preferences.themesFollowAppearance)
+            return;
+        if (self.highlighter.isActive)
+            [self setupEditor:@"editorStyleName"];
+        [self.renderer renderIfPreferencesChanged];
+    }
     else if (object == [NSUserDefaults standardUserDefaults])
     {
         // Issue #760: CFPrefs can deliver this on AppKit's event thread.
@@ -3049,7 +3061,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
     MPExportPanelAccessoryViewController *controller =
         [[MPExportPanelAccessoryViewController alloc] init];
-    controller.stylesIncluded = (BOOL)self.preferences.htmlStyleName;
+    controller.stylesIncluded = (BOOL)self.preferences.effectiveHtmlStyleName;
     controller.highlightingIncluded = self.preferences.htmlSyntaxHighlighting;
     panel.accessoryView = controller.view;
 
@@ -3671,7 +3683,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     // MPRenderer.render), which the WebView has not cached. This is the same
     // trick used for edited local images (issue #110), and it also forces a
     // refresh even when no file-watcher change event preceded the reload.
-    NSString *stylePath = MPStylePathForName(self.preferences.htmlStyleName);
+    NSString *stylePath = MPStylePathForName(self.preferences.effectiveHtmlStyleName);
     if (stylePath)
         [self.renderer bumpTimestampForResourcePath:stylePath];
     NSString *themePath =
@@ -3869,6 +3881,8 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
 
     if (!changedKey || [changedKey isEqualToString:@"editorBaseFontInfo"]
             || [changedKey isEqualToString:@"editorStyleName"]
+            || [changedKey isEqualToString:@"themesFollowAppearance"]
+            || [changedKey isEqualToString:@"editorDarkStyleName"]
             || [changedKey isEqualToString:@"editorLineSpacing"])
     {
         [self applyEditorFontAndParagraphStyle];
@@ -3877,7 +3891,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
         self.highlighter.styles = nil;
         [self.highlighter readClearTextStylesFromTextView];
 
-        NSString *themeName = [self.preferences.editorStyleName copy];
+        NSString *themeName = [self.preferences.effectiveEditorStyleName copy];
         if (themeName.length)
         {
             NSString *path = MPThemePathForName(themeName);
@@ -3885,7 +3899,7 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
             [self.highlighter applyStylesFromStylesheet:themeString
                                        withErrorHandler:
                 ^(NSArray *errorMessages) {
-                    self.preferences.editorStyleName = nil;
+                    self.preferences.effectiveEditorStyleName = nil;
                 }];
         }
 

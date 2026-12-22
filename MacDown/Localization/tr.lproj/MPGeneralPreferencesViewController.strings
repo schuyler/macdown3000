@@ -31,3 +31,24 @@
 
 /* Class = "NSButtonCell"; title = "Auto-save and auto-reload documents"; ObjectID = "aSv-Bc-cel"; */
 "aSv-Bc-cel.title" = "Belgeleri otomatik kaydet ve yeniden yükle";
+
+/* Class = "NSBox"; title = "Appearance"; ObjectID = "Apr-Bx-Ap1"; */
+"Apr-Bx-Ap1.title" = "Görünüm";
+
+/* Class = "NSTextFieldCell"; title = "Appearance:"; ObjectID = "Apr-Lc-Cl4"; */
+"Apr-Lc-Cl4.title" = "Görünüm:";
+
+/* Class = "NSMenuItem"; title = "System"; ObjectID = "Apr-It-Sy8"; */
+"Apr-It-Sy8.title" = "Sistem";
+
+/* Class = "NSMenuItem"; title = "Light"; ObjectID = "Apr-It-Lg9"; */
+"Apr-It-Lg9.title" = "Açık";
+
+/* Class = "NSMenuItem"; title = "Dark"; ObjectID = "Apr-It-Dk0"; */
+"Apr-It-Dk0.title" = "Koyu";
+
+/* Class = "NSPopUpButtonCell"; title = "System"; ObjectID = "Apr-Pc-Cl6"; */
+"Apr-Pc-Cl6.title" = "Sistem";
+
+/* Class = "NSButtonCell"; title = "Use separate themes for light and dark appearance"; ObjectID = "Apr-Cc-Ce2"; */
+"Apr-Cc-Ce2.title" = "Açık ve koyu görünüm için ayrı temalar kullan";

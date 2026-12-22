@@ -49,7 +49,6 @@
 
 - (void)tearDown
 {
-    // Only restore font info which is what the original test modified
     self.preferences.editorBaseFontInfo = self.oldFontInfo;
     [self.preferences synchronize];
     [super tearDown];
@@ -289,7 +288,6 @@
     self.preferences.htmlHighlightingThemeName = original;
     [self.preferences synchronize];
 }
-
 
 #pragma mark - Singleton Tests
 
@@ -639,10 +637,10 @@
     // Create new preferences instance
     MPPreferences *prefs = [[MPPreferences alloc] init];
 
-    // Fresh install should set migration version to current (6)
+    // Fresh install should set migration version to current (7)
     NSInteger version = [defaults integerForKey:@"MPMigrationVersion"];
-    XCTAssertEqual(version, 6,
-                   @"Fresh installation should set migration version to 6");
+    XCTAssertEqual(version, 7,
+                   @"Fresh installation should set migration version to 7");
 
     // Intra-emphasis should be disabled
     XCTAssertFalse(prefs.extensionIntraEmphasis,
@@ -696,10 +694,10 @@
     // Trigger initialization
     MPPreferences *prefs = [[MPPreferences alloc] init];
 
-    // Migration version should be updated to 6
+    // Migration version should be updated to 7
     NSInteger version = [defaults integerForKey:@"MPMigrationVersion"];
-    XCTAssertEqual(version, 6,
-                   @"Migration version should be updated to 6");
+    XCTAssertEqual(version, 7,
+                   @"Migration version should be updated to 7");
 
     // Version 2 migration: task list should be enabled
     XCTAssertTrue(prefs.htmlTaskList,
@@ -760,10 +758,10 @@
     // Trigger initialization
     MPPreferences *prefs = [[MPPreferences alloc] init];
 
-    // Migration version should be updated to 6
+    // Migration version should be updated to 7
     NSInteger version = [defaults integerForKey:@"MPMigrationVersion"];
-    XCTAssertEqual(version, 6,
-                   @"Migration version should be updated to 6");
+    XCTAssertEqual(version, 7,
+                   @"Migration version should be updated to 7");
 
     // Version 3 migration: intra-emphasis should be disabled
     XCTAssertFalse(prefs.extensionIntraEmphasis,
@@ -904,10 +902,10 @@
     XCTAssertFalse(prefs.extensionIntraEmphasis,
                    @"Version 3 migration should disable intra-emphasis for existing users");
 
-    // Migration version should be updated to 6
+    // Migration version should be updated to 7
     NSInteger version = [defaults integerForKey:@"MPMigrationVersion"];
-    XCTAssertEqual(version, 6,
-                   @"Migration version should be updated to 6 after migration");
+    XCTAssertEqual(version, 7,
+                   @"Migration version should be updated to 7 after migration");
 
     // Restore original values
     if (originalVersion)
@@ -1054,10 +1052,10 @@
     XCTAssertTrue(prefs.editorAutoSave,
                   @"Migration should default editorAutoSave to YES for existing users");
 
-    // Migration version should be updated to 6
+    // Migration version should be updated to 7
     NSInteger version = [defaults integerForKey:@"MPMigrationVersion"];
-    XCTAssertEqual(version, 6,
-                   @"Migration version should be updated to 6");
+    XCTAssertEqual(version, 7,
+                   @"Migration version should be updated to 7");
 
     // Restore original values
     if (originalVersion)
@@ -1344,7 +1342,7 @@
             // bookkeeping advances even when explicit current choices are protected.
             XCTAssertFalse(preferences.extensionIntraEmphasis);
             XCTAssertTrue(preferences.htmlDetectFrontMatter);
-            XCTAssertEqual([startupDefaults integerForKey:@"MPMigrationVersion"], 6);
+            XCTAssertEqual([startupDefaults integerForKey:@"MPMigrationVersion"], 7);
             XCTAssertTrue([startupDefaults boolForKey:@"MPDidApplyTaskListDefaultFix"]);
         } @finally {
             dispatch_semaphore_signal(release);
@@ -1439,7 +1437,7 @@
         XCTAssertNotNil(persisted[@"firstVersionInstalled"]);
         XCTAssertEqualObjects(persisted[@"editorAutoSave"], @YES);
         XCTAssertEqualObjects(persisted[@"editorMaximumWidth"], @1000.0);
-        XCTAssertEqualObjects(persisted[@"MPMigrationVersion"], @6);
+        XCTAssertEqualObjects(persisted[@"MPMigrationVersion"], @7);
         XCTAssertNil(persisted[@"MPPendingLegacyPreferenceClears"]);
         XCTAssertNil(preferences.editorStyleName);
         XCTAssertNil(preferences.htmlStyleName);

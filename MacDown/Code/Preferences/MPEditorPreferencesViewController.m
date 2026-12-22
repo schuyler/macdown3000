@@ -74,7 +74,7 @@ NSString * const MPDidRequestEditorSetupNotificationKeyName =
     [self.themeSelect addItemWithTitle:@""];
     [self.themeSelect addItemsWithTitles:itemTitles];
 
-    NSString *title = [self.preferences.editorStyleName copy];
+    NSString *title = [self.preferences.effectiveEditorStyleName copy];
     if (title.length)
         [self.themeSelect selectItemWithTitle:title];
 
@@ -121,10 +121,7 @@ NSString * const MPDidRequestEditorSetupNotificationKeyName =
     NSString *title = sender.selectedItem.title;
 
     // Special case: the first (empty) item. No stylesheets will be used.
-    if (!title.length)
-        self.preferences.editorStyleName = nil;
-    else
-        self.preferences.editorStyleName = title;
+    self.preferences.effectiveEditorStyleName = title.length ? title : nil;
 }
 
 - (IBAction)invokeStylesheetFunction:(NSSegmentedControl *)sender

@@ -16,9 +16,67 @@
         <customObject id="-1" userLabel="First Responder" customClass="FirstResponder"/>
         <customObject id="-3" userLabel="Application" customClass="NSObject"/>
         <customView id="Hz6-mo-xeY">
-            <rect key="frame" x="0.0" y="0.0" width="353" height="325"/>
+            <rect key="frame" x="0.0" y="0.0" width="353" height="388"/>
             <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
             <subviews>
+                <box autoresizesSubviews="NO" title="Appearance" borderType="line" translatesAutoresizingMaskIntoConstraints="NO" id="Apr-Bx-Ap1">
+                    <rect key="frame" x="17" y="270" width="319" height="55"/>
+                    <view key="contentView" id="Apr-Ct-Vw2">
+                        <rect key="frame" x="1" y="1" width="317" height="39"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        <subviews>
+                            <textField horizontalHuggingPriority="251" verticalHuggingPriority="750" allowsCharacterPickerTouchBarItem="YES" translatesAutoresizingMaskIntoConstraints="NO" id="Apr-Lb-Lb3">
+                                <rect key="frame" x="14" y="62" width="75" height="17"/>
+                                <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" title="Appearance:" id="Apr-Lc-Cl4">
+                                    <font key="font" metaFont="system"/>
+                                    <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                    <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                                </textFieldCell>
+                            </textField>
+                            <popUpButton verticalHuggingPriority="750" translatesAutoresizingMaskIntoConstraints="NO" id="Apr-Pp-Pb5">
+                                <rect key="frame" x="93" y="57" width="90" height="26"/>
+                                <popUpButtonCell key="cell" type="push" title="System" bezelStyle="rounded" alignment="left" lineBreakMode="truncatingTail" state="on" borderStyle="borderAndBezel" imageScaling="proportionallyDown" inset="2" selectedItem="Apr-It-Sy8" id="Apr-Pc-Cl6">
+                                    <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
+                                    <font key="font" metaFont="menu"/>
+                                    <menu key="menu" id="Apr-Mn-Mn7">
+                                        <items>
+                                            <menuItem title="System" state="on" id="Apr-It-Sy8"/>
+                                            <menuItem title="Light" tag="1" id="Apr-It-Lg9"/>
+                                            <menuItem title="Dark" tag="2" id="Apr-It-Dk0"/>
+                                        </items>
+                                    </menu>
+                                </popUpButtonCell>
+                                <connections>
+                                    <action selector="changeAppAppearance:" target="-2" id="Apr-Ac-Ac3"/>
+                                    <binding destination="-2" name="selectedTag" keyPath="self.preferences.appAppearance" id="Apr-Bd-Bd4"/>
+                                </connections>
+                            </popUpButton>
+                            <button translatesAutoresizingMaskIntoConstraints="NO" id="Apr-Ck-Ck1">
+                                <rect key="frame" x="16" y="33" width="285" height="18"/>
+                                <buttonCell key="cell" type="check" title="Use separate themes for light and dark appearance" lineBreakMode="wordWrap" bezelStyle="regularSquare" imagePosition="left" state="on" inset="2" id="Apr-Cc-Ce2">
+                                    <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
+                                    <font key="font" metaFont="system"/>
+                                </buttonCell>
+                                <connections>
+                                    <binding destination="-2" name="value" keyPath="self.preferences.themesFollowAppearance" id="Apr-Bd-Bd5"/>
+                                </connections>
+                            </button>
+                        </subviews>
+                    </view>
+                    <constraints>
+                        <constraint firstItem="Apr-Lb-Lb3" firstAttribute="leading" secondItem="Apr-Bx-Ap1" secondAttribute="leading" constant="16" id="Apr-K1-Cn1"/>
+                        <constraint firstItem="Apr-Pp-Pb5" firstAttribute="leading" secondItem="Apr-Lb-Lb3" secondAttribute="trailing" constant="8" id="Apr-K2-Cn2"/>
+                        <constraint firstItem="Apr-Pp-Pb5" firstAttribute="top" secondItem="Apr-Bx-Ap1" secondAttribute="top" constant="22" id="Apr-K3-Cn3"/>
+                        <constraint firstItem="Apr-Lb-Lb3" firstAttribute="baseline" secondItem="Apr-Pp-Pb5" secondAttribute="baseline" id="Apr-K4-Cn4"/>
+                        <constraint firstAttribute="trailing" relation="greaterThanOrEqual" secondItem="Apr-Pp-Pb5" secondAttribute="trailing" constant="16" id="Apr-K5-Cn5"/>
+                        <constraint firstItem="Apr-Ck-Ck1" firstAttribute="top" secondItem="Apr-Pp-Pb5" secondAttribute="bottom" constant="8" id="Apr-K6-Cn6"/>
+                        <constraint firstItem="Apr-Ck-Ck1" firstAttribute="leading" secondItem="Apr-Bx-Ap1" secondAttribute="leading" constant="16" id="Apr-K7-Cn7"/>
+                        <constraint firstAttribute="trailing" secondItem="Apr-Ck-Ck1" secondAttribute="trailing" constant="16" id="Apr-K8-Cn8"/>
+                        <constraint firstAttribute="bottom" secondItem="Apr-Ck-Ck1" secondAttribute="bottom" constant="11" id="Apr-K9-Cn9"/>
+                    </constraints>
+                    <color key="borderColor" white="0.0" alpha="0.41999999999999998" colorSpace="calibratedWhite"/>
+                    <color key="fillColor" white="0.0" alpha="0.0" colorSpace="calibratedWhite"/>
+                </box>
                 <box autoresizesSubviews="NO" title="Update" borderType="line" translatesAutoresizingMaskIntoConstraints="NO" id="eLn-fW-Agu">
                     <rect key="frame" x="17" y="16" width="319" height="54"/>
                     <view key="contentView" id="pfL-Xy-QHh">
@@ -185,7 +243,10 @@
                 <constraint firstItem="eLn-fW-Agu" firstAttribute="leading" secondItem="Hz6-mo-xeY" secondAttribute="leading" constant="20" id="JVD-9m-cDN"/>
                 <constraint firstItem="Nma-PL-ZvX" firstAttribute="leading" secondItem="Hz6-mo-xeY" secondAttribute="leading" constant="20" id="Xks-uM-jKA"/>
                 <constraint firstAttribute="trailing" secondItem="eLn-fW-Agu" secondAttribute="trailing" constant="20" id="g57-m5-Sn8"/>
-                <constraint firstItem="Nma-PL-ZvX" firstAttribute="top" secondItem="Hz6-mo-xeY" secondAttribute="top" constant="20" id="gEA-mp-WFK"/>
+                <constraint firstItem="Apr-Bx-Ap1" firstAttribute="top" secondItem="Hz6-mo-xeY" secondAttribute="top" constant="20" id="Apr-V1-Vc1"/>
+                <constraint firstItem="Apr-Bx-Ap1" firstAttribute="leading" secondItem="Hz6-mo-xeY" secondAttribute="leading" constant="20" id="Apr-V2-Vc2"/>
+                <constraint firstAttribute="trailing" secondItem="Apr-Bx-Ap1" secondAttribute="trailing" constant="20" id="Apr-V3-Vc3"/>
+                <constraint firstItem="Nma-PL-ZvX" firstAttribute="top" secondItem="Apr-Bx-Ap1" secondAttribute="bottom" constant="8" id="gEA-mp-WFK"/>
                 <constraint firstAttribute="trailing" secondItem="Nma-PL-ZvX" secondAttribute="trailing" constant="20" id="vgl-l0-6gP"/>
                 <constraint firstAttribute="bottom" secondItem="eLn-fW-Agu" secondAttribute="bottom" constant="20" id="vuS-pt-xOq"/>
             </constraints>

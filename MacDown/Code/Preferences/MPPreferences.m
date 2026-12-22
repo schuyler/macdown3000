@@ -32,7 +32,9 @@ static CGFloat    const kMPDefaultEditorVerticalInset = 30.0;
 static CGFloat    const kMPDefaultEditorLineSpacing = 3.0;
 static BOOL       const kMPDefaultEditorSyncScrolling = YES;
 static NSString * const kMPDefaultEditorThemeName = @"Tomorrow+";
+static NSString * const kMPDefaultEditorDarkThemeName = @"GitHub Dark Default+";
 static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
+static NSString * const kMPDefaultHtmlDarkStyleName = @"Github2 (dark)";
 
 
 @interface MPPreferences ()
@@ -302,6 +304,9 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 @dynamic editorSyncScrolling;
 @dynamic editorSmartHome;
 @dynamic editorStyleName;
+@dynamic appAppearance;
+@dynamic themesFollowAppearance;
+@dynamic editorDarkStyleName;
 @dynamic editorHorizontalInset;
 @dynamic editorVerticalInset;
 @dynamic editorLineSpacing;
@@ -322,6 +327,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
 
 @dynamic htmlTemplateName;
 @dynamic htmlStyleName;
+@dynamic htmlDarkStyleName;
 @dynamic htmlDetectFrontMatter;
 @dynamic htmlTaskList;
 @dynamic htmlHideHorizontalRules;
@@ -379,6 +385,56 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
         default:
             return @"* ";
     }
+}
+
+- (NSAppearance *)applicationAppearance
+{
+    switch (self.appAppearance)
+    {
+        case MPAppAppearanceLight:
+            return [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        case MPAppAppearanceDark:
+            return [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        default:
+            return nil;
+    }
+}
+
+- (BOOL)themesUseDarkHalf
+{
+    if (!self.themesFollowAppearance)
+        return NO;
+    NSString *match = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:
+        @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [match isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+- (NSString *)effectiveEditorStyleName
+{
+    return [self themesUseDarkHalf] ? self.editorDarkStyleName
+                                    : self.editorStyleName;
+}
+
+- (void)setEffectiveEditorStyleName:(NSString *)styleName
+{
+    if ([self themesUseDarkHalf])
+        self.editorDarkStyleName = styleName;
+    else
+        self.editorStyleName = styleName;
+}
+
+- (NSString *)effectiveHtmlStyleName
+{
+    return [self themesUseDarkHalf] ? self.htmlDarkStyleName
+                                    : self.htmlStyleName;
+}
+
+- (void)setEffectiveHtmlStyleName:(NSString *)styleName
+{
+    if ([self themesUseDarkHalf])
+        self.htmlDarkStyleName = styleName;
+    else
+        self.htmlStyleName = styleName;
 }
 
 #pragma mark - Private
@@ -510,6 +566,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
  * - Version 4: Clear stale split view autosave (Issue #309)
  * - Version 5: Auto-save preference default
  * - Version 6: Document zoom level default (100%)
+ * - Version 7: Dark editor theme and preview style defaults
  */
 - (NSInteger)effectiveMigrationVersion
 {
@@ -548,7 +605,7 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
  */
 - (void)applyPreferencesMigrations
 {
-    static NSInteger const kMPCurrentMigrationVersion = 6;
+    static NSInteger const kMPCurrentMigrationVersion = 7;
     NSUserDefaults *defaults = self.userDefaults;
 
     NSInteger currentVersion = [self effectiveMigrationVersion];
@@ -626,6 +683,17 @@ static NSString * const kMPDefaultHtmlStyleName = @"GitHub2";
     {
         if ([self mayApplyMigrationDefaultForKey:@"documentZoomLevel"])
             self.documentZoomLevel = 1.0;
+    }
+
+    // Migration Version 7: Dark halves of the light/dark theme pairs
+    // Migrations also run on fresh installs, so no fresh-install default is
+    // needed. Seeding on every launch would undo a deliberate blank choice.
+    if (currentVersion < 7)
+    {
+        if ([self mayApplyMigrationDefaultForKey:@"editorDarkStyleName"])
+            self.editorDarkStyleName = kMPDefaultEditorDarkThemeName;
+        if ([self mayApplyMigrationDefaultForKey:@"htmlDarkStyleName"])
+            self.htmlDarkStyleName = kMPDefaultHtmlDarkStyleName;
     }
 
     // Update to current version
