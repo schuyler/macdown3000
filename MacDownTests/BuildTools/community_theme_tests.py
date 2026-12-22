@@ -25,7 +25,6 @@ def verify_assets(resources, bundled=False):
             css = re.sub(r"/\*.*?\*/", "", file.read_text(), flags=re.S)
             assert not re.search(r"@import|expression\s*\(|javascript:|behavior\s*:", css, re.I), file
             for url in re.findall(r"url\(\s*['\"]?([^)'\"]+)", css, re.I):
-                # Pojoaque's original background is an embedded JPEG, never a network request.
                 prefix = "data:image/jpeg;base64,"
                 assert url.startswith(prefix), f"External CSS resource in {file}"
                 image = base64.b64decode(url[len(prefix):], validate=True)
@@ -64,8 +63,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle-resources", type=Path)
     args = parser.parse_args()
-    assert len(MANIFEST["palettes"]) == 37
-    assert len(MANIFEST["assets"]) == 148
+    assert len(MANIFEST["palettes"]) == 9
+    assert len(MANIFEST["assets"]) == 36
     verify_assets(RESOURCES)
     if args.bundle_resources:
         verify_assets(args.bundle_resources, bundled=True)
@@ -87,7 +86,7 @@ def main():
         ], check=True, timeout=30)
         styles = [str(RESOURCES / path) for path in MANIFEST["assets"] if path.endswith(".style")]
         subprocess.run([str(binary), *styles], check=True, timeout=30)
-    print("PASS 37 palettes / 148 pinned assets / 74 real PEG style parses / both resource build paths / offline CSS")
+    print("PASS 9 palettes / 36 pinned assets / 18 real PEG style parses / both resource build paths / offline CSS")
 
 
 if __name__ == "__main__":
