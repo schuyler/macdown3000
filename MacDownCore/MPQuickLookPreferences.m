@@ -14,6 +14,8 @@ static NSString * const kMPPreferenceSuiteName = @"app.macdown.macdown3000";
 
 // Preference keys (matching MPPreferences.h)
 static NSString * const kMPHtmlStyleNameKey = @"htmlStyleName";
+static NSString * const kMPHtmlDarkStyleNameKey = @"htmlDarkStyleName";
+static NSString * const kMPThemesFollowAppearanceKey = @"themesFollowAppearance";
 static NSString * const kMPHtmlHighlightingThemeNameKey = @"htmlHighlightingThemeName";
 static NSString * const kMPHtmlSyntaxHighlightingKey = @"htmlSyntaxHighlighting";
 static NSString * const kMPExtensionTablesKey = @"extensionTables";
@@ -25,6 +27,7 @@ static NSString * const kMPHtmlHideHorizontalRulesKey = @"htmlHideHorizontalRule
 
 // Default values
 static NSString * const kMPDefaultStyleName = @"GitHub2";
+static NSString * const kMPDefaultDarkStyleName = @"Github2 (dark)";
 static NSString * const kMPDefaultHighlightingThemeName = @"tomorrow";
 
 
@@ -90,6 +93,10 @@ static NSString * const kMPDefaultHighlightingThemeName = @"tomorrow";
 
 - (NSString *)styleNameForDarkAppearance:(BOOL)dark
 {
+    if (dark && [self boolPreferenceForKey:kMPThemesFollowAppearanceKey
+                              defaultValue:NO])
+        return [self stringPreferenceForKey:kMPHtmlDarkStyleNameKey
+                               defaultValue:kMPDefaultDarkStyleName];
     return [self styleName];
 }
 
