@@ -1,6 +1,5 @@
 """Pinned theme assets, offline CSS, real PEG parser and optional bundle integrity."""
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -23,12 +22,7 @@ def verify_assets(resources, bundled=False):
         assert hashlib.sha256(file.read_bytes()).hexdigest() == digest, f"Changed asset: {file}"
         if file.suffix == ".css":
             css = re.sub(r"/\*.*?\*/", "", file.read_text(), flags=re.S)
-            assert not re.search(r"@import|expression\s*\(|javascript:|behavior\s*:", css, re.I), file
-            for url in re.findall(r"url\(\s*['\"]?([^)'\"]+)", css, re.I):
-                prefix = "data:image/jpeg;base64,"
-                assert url.startswith(prefix), f"External CSS resource in {file}"
-                image = base64.b64decode(url[len(prefix):], validate=True)
-                assert image.startswith(b"\xff\xd8\xff") and len(image) < 16384, file
+            assert not re.search(r"@import|url\s*\(|expression\s*\(|javascript:|behavior\s*:", css, re.I), file
     for directory in ("Themes", "Styles", "Prism/themes" if bundled else "CommunityPrismThemes"):
         assert (resources / directory / "COMMUNITY-THEMES-LICENSE.txt").is_file(), directory
 
