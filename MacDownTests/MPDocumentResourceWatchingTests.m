@@ -180,6 +180,27 @@
     XCTAssertTrue(rendered, @"The edit must reach the preview");
 }
 
+// Saves in place, then waits one more main-queue turn so the asynchronous
+// -startFileWatching that -writeToURL:ofType:error: queued has run.
+- (void)saveInPlace:(MPDocument *)document
+{
+    __block BOOL finished = NO;
+    __block NSError *saveError = nil;
+    [document saveToURL:document.fileURL ofType:@"net.daringfireball.markdown"
+       forSaveOperation:NSSaveOperation
+      completionHandler:^(NSError *error) {
+        saveError = error;
+        finished = YES;
+    }];
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL { return finished; }),
+                  @"Precondition: the save finished");
+    XCTAssertNil(saveError);
+
+    __block BOOL turned = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ turned = YES; });
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL { return turned; }));
+}
+
 #pragma mark - Tests
 
 // The page a document loads must already carry the stamps of the files it
@@ -243,6 +264,51 @@
         [self evaluate:@"window.mpLoadedPageMarker || 'reloaded'" in:document],
         @"kept",
         @"The first edit after opening must not reload the whole preview");
+    [document updateChangeCount:NSChangeCleared];
+    [document close];
+}
+
+// Saving restarts the document-file watcher, not the resource watchers: the
+// first edit after a save must update the preview in place and leave the
+// image URL as it was.
+- (void)testFirstEditAfterSaveUpdatesPreviewInPlace
+{
+    NSURL *url = [self writeDocumentWithImages:1];
+    MPDocument *document = [self openDocumentOfClass:[MPDocument class]
+                                               atURL:url images:1];
+    NSString *sourceBefore = [self imageSourceIn:document];
+
+    [self saveInPlace:document];
+    [self evaluate:@"window.mpLoadedPageMarker = 'kept'" in:document];
+    [self appendWord:@"edited" to:document];
+
+    XCTAssertEqualObjects(
+        [self evaluate:@"window.mpLoadedPageMarker || 'reloaded'" in:document],
+        @"kept",
+        @"The first edit after a save must not reload the whole preview");
+    XCTAssertEqualObjects([self imageSourceIn:document], sourceBefore,
+                          @"A save must not change the image's URL");
+    [document updateChangeCount:NSChangeCleared];
+    [document close];
+}
+
+// Watching the document's files continues across a save: an image written
+// after the save shows without any edit.
+- (void)testImageWrittenAfterSaveIsShownWithoutAnEdit
+{
+    NSURL *url = [self writeDocumentWithImages:1];
+    MPDocument *document = [self openDocumentOfClass:[MPDocument class]
+                                               atURL:url images:1];
+    [self saveInPlace:document];
+
+    [self writeImageOfWidth:2 named:@"image-0.png"];
+
+    BOOL shown = MPRunLoopUntil(10.0, ^BOOL {
+        return [[self evaluate:@"String(document.images[0].naturalWidth)"
+                            in:document] isEqualToString:@"2"];
+    });
+    XCTAssertTrue(shown, @"An image written after a save must reach the "
+                          "preview without an edit");
     [document updateChangeCount:NSChangeCleared];
     [document close];
 }
