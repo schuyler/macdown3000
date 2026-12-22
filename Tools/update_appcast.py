@@ -43,7 +43,7 @@ DEFAULT_GIT = 'git'
 
 DEFAULT_STAPLER = 'xcrun stapler'
 
-DEFAULT_PBXPROJ = 'MacDown 3000.xcodeproj/project.pbxproj'
+PBXPROJ = 'MacDown 3000.xcodeproj/project.pbxproj'
 
 DEFAULT_RELEASE_URL_BASE = (
     'https://github.com/schuyler/macdown3000/releases/download')
@@ -451,34 +451,28 @@ def bundle_version_for_tag(git, tag):
     return value
 
 
-def minimum_system_version_from_pbxproj(path):
-    try:
-        with open(path, encoding='utf-8') as handle:
-            text = handle.read()
-    except OSError as error:
-        raise Failure('cannot read --pbxproj %s: %s' % (path, error))
-
-    values = sorted(set(DEPLOYMENT_TARGET_RE.findall(text)))
-    if not values:
-        raise Failure(
-            'no MACOSX_DEPLOYMENT_TARGET found in --pbxproj %s' % path)
-    if len(values) > 1:
-        raise Failure(
-            'MACOSX_DEPLOYMENT_TARGET disagrees across --pbxproj %s: %s'
-            % (path, ', '.join(values)))
-    return values[0]
-
-
-def changelog_for_tag(git, tag):
-    completed = run_git(git, ['show', '%s:CHANGELOG.md' % tag])
+def file_at_tag(git, tag, path):
+    completed = run_git(git, ['show', '%s:%s' % (tag, path)])
     if completed.returncode != 0:
         raise Failure(
-            'git show %s:CHANGELOG.md failed: %s'
-            % (tag, completed.stderr.decode('utf-8', 'replace').strip()))
+            'git show %s:%s failed: %s'
+            % (tag, path, completed.stderr.decode('utf-8', 'replace').strip()))
     try:
         return completed.stdout.decode('utf-8')
     except UnicodeDecodeError as error:
-        raise Failure('CHANGELOG.md at %s is not UTF-8: %s' % (tag, error))
+        raise Failure('%s at %s is not UTF-8: %s' % (path, tag, error))
+
+
+def minimum_system_version_from_pbxproj(text, tag):
+    values = sorted(set(DEPLOYMENT_TARGET_RE.findall(text)))
+    if not values:
+        raise Failure(
+            'no MACOSX_DEPLOYMENT_TARGET found in %s at %s' % (PBXPROJ, tag))
+    if len(values) > 1:
+        raise Failure(
+            'MACOSX_DEPLOYMENT_TARGET disagrees across %s at %s: %s'
+            % (PBXPROJ, tag, ', '.join(values)))
+    return values[0]
 
 
 def changelog_section(text, short_version, tag):
@@ -629,9 +623,6 @@ def build_parser():
     parser.add_argument('--stapler', default=DEFAULT_STAPLER,
                         help='the stapler command, possibly with arguments '
                              '(--release mode)')
-    parser.add_argument('--pbxproj', default=DEFAULT_PBXPROJ,
-                        help='Xcode project file to read '
-                             'MACOSX_DEPLOYMENT_TARGET from (--release mode)')
     parser.add_argument('--release-url-base', default=DEFAULT_RELEASE_URL_BASE,
                         help='GitHub release download base URL, used for '
                              'both the download and the enclosure URL '
@@ -665,9 +656,9 @@ def run_release(args):
     resolve_tag(args.git, tag)
     bundle_version = bundle_version_for_tag(args.git, tag)
     minimum_system_version = minimum_system_version_from_pbxproj(
-        args.pbxproj)
+        file_at_tag(args.git, tag, PBXPROJ), tag)
     description = changelog_section(
-        changelog_for_tag(args.git, tag), short_version, tag)
+        file_at_tag(args.git, tag, 'CHANGELOG.md'), short_version, tag)
 
     url = '%s/%s/MacDown-%s.dmg' % (args.release_url_base, tag, short_version)
     dmg_path = download_dmg(url)
