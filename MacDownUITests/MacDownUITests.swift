@@ -397,11 +397,21 @@ final class MacDownUITests: XCTestCase {
         wait(for: [expectation(for: NSPredicate(format: "state == %d",
                                                 XCUIApplication.State.runningForeground.rawValue),
                                evaluatedWith: app)], timeout: 10)
+        return try startCommandLineTool(try commandLineToolURL(), arguments,
+                                        standardInput: standardInput)
+    }
+
+    /// The tool inside the running app's bundle.
+    private func commandLineToolURL() throws -> URL {
         let bundleURL = try XCTUnwrap(NSRunningApplication.runningApplications(
             withBundleIdentifier: "app.macdown.macdown3000-debug").first?.bundleURL)
+        return bundleURL.appendingPathComponent("Contents/SharedSupport/bin/macdown")
+    }
+
+    private func startCommandLineTool(_ tool: URL, _ arguments: [String],
+                                      standardInput: Any) throws -> Process {
         let process = Process()
-        process.executableURL = bundleURL
-            .appendingPathComponent("Contents/SharedSupport/bin/macdown")
+        process.executableURL = tool
         process.arguments = arguments
         process.standardInput = standardInput
         // Teardown blocks run last-in, first-out: the tool is stopped first.
@@ -425,6 +435,14 @@ final class MacDownUITests: XCTestCase {
         unlink(queue.appendingPathComponent("requests.plist").path)
     }
 
+    /// AppKit creates an Untitled window at launch or on reopen, before the
+    /// tool's files open, so a short wait after they appear is enough.
+    private func assertNoUntitledWindow() {
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertFalse(app.windows["Untitled"].exists,
+                       "Opening files with the tool must not add an Untitled window")
+    }
+
     private func assertExitsCleanly(_ process: Process) {
         let exited = NSPredicate { _, _ in !process.isRunning }
         XCTAssertEqual(XCTWaiter().wait(for: [expectation(for: exited, evaluatedWith: process)],
@@ -440,12 +458,32 @@ final class MacDownUITests: XCTestCase {
         // Stands in for a launcher's inherited pipe; the write end stays open.
         let pipe = Pipe()
         pipe.fileHandleForWriting.write(Data("unrelated\n".utf8))
+        // With no window visible, the reopen the tool sends decides whether
+        // AppKit adds an Untitled window.
+        closeWindows(app.windows.matching(identifier: "Untitled"))
 
         assertExitsCleanly(try runCommandLineTool([file.path], standardInput: pipe))
 
         let window = app.windows["one.md"]
         XCTAssertTrue(window.waitForExistence(timeout: 10))
+        assertNoUntitledWindow()
         closeWindows(app.windows.matching(identifier: "one.md"))
+    }
+
+    /// The tool launches the app with its file and no Untitled window.
+    func testCommandLineToolLaunchesAppWithoutUntitledWindow() throws {
+        let file = try makeTemporaryDirectory().appendingPathComponent("launch.md")
+        try "launch\n".write(to: file, atomically: true, encoding: .utf8)
+        let tool = try commandLineToolURL()
+        app.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
+
+        assertExitsCleanly(try startCommandLineTool(tool, [file.path],
+                                                    standardInput: FileHandle.nullDevice))
+
+        XCTAssertTrue(app.windows["launch.md"].waitForExistence(timeout: 15))
+        assertNoUntitledWindow()
+        closeWindows(app.windows.matching(identifier: "launch.md"))
     }
 
     /// One invocation with several paths opens each of them (#620).
