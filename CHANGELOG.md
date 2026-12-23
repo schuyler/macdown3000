@@ -60,6 +60,7 @@ This release adds Insert Table and Insert Code Block to the Format menu, an app 
 - Publish a Sparkle appcast item at every RC cut and verify its signature (#746, PR #755) -- thanks @devious507 for the report!
 - Read the appcast's minimum macOS version from the release tag (#753, PR #773)
 - Run smoke and UI tests on pull requests that change UI tests; unsandbox the UI-test runner (PR #751, PR #766)
+- Quit the app the release launch smoke test starts, so leftover instances no longer take the command-line tool UI tests' requests (PR #795)
 - New UI tests for the command-line tool (including that it opens files without an Untitled window), undo with a hidden editor, external-change prompts, Help reuse and indent selections (#757, PR #752, PR #758, PR #766, PR #794)
 - Fix flaky or environment-dependent tests: Quick Look completion timeout, Help reuse, marked-text setup, bundled editor themes, a render-deferral test that loaded a cached MathJax (#747, #756, #761, #712, PR #754, PR #759, PR #763, PR #772, PR #793)
 - Bump cocoapods to 1.17.0, rexml to 3.4.8, sass to 1.109.0, @primer/css to 22.3.4 and @primer/primitives to 11.10.1 (PR #517, PR #737, PR #745, PR #738, PR #673, PR #739, PR #733)
