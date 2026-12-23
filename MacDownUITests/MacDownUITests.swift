@@ -499,8 +499,9 @@ final class MacDownUITests: XCTestCase {
 
         XCTAssertTrue(app.windows["one.md"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.windows["two.md"].waitForExistence(timeout: 10))
-        closeWindows(app.windows.matching(identifier: "one.md"))
+        // two.md opens over one.md and can cover its close button.
         closeWindows(app.windows.matching(identifier: "two.md"))
+        closeWindows(app.windows.matching(identifier: "one.md"))
     }
 
     /// The tool waits for stdin that arrives after it has started (#620).
