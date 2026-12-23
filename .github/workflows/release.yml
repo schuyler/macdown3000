@@ -244,7 +244,8 @@ jobs:
             ELAPSED=$((ELAPSED + 1))
           done
           if kill -0 $APP_PID 2>/dev/null; then
-            kill $APP_PID 2>/dev/null
+            # $APP_PID is `open -W`; ending it leaves the app running.
+            pkill -f "$APP_PATH/Contents/MacOS/" 2>/dev/null
             TIMED_OUT=true
           fi
           EXIT_CODE=0
@@ -273,7 +274,8 @@ jobs:
             ELAPSED=$((ELAPSED + 1))
           done
           if kill -0 $APP_PID 2>/dev/null; then
-            kill $APP_PID 2>/dev/null
+            # $APP_PID is `open -W`; ending it leaves the app running.
+            pkill -f "$APP_PATH/Contents/MacOS/" 2>/dev/null
             TIMED_OUT=true
           fi
           EXIT_CODE=0
@@ -297,6 +299,11 @@ jobs:
           defaults delete com.uranusjr.macdown 2>/dev/null || true
           defaults delete app.macdown.macdown3000 2>/dev/null || true
 
+          # A leftover instance would receive later `macdown` requests in this job.
+          if pgrep -f "$APP_PATH/Contents/MacOS/" >/dev/null; then
+            echo "ERROR: MacDown is still running after the launch test"
+            exit 1
+          fi
           echo "Smoke test passed"
 
       # Keep in sync with the ui-test job in smoke-test.yml
