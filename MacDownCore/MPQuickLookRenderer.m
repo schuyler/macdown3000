@@ -6,6 +6,7 @@
 //  Copyright (c) 2025 Tzu-ping Chung. All rights reserved.
 //
 
+#import <AppKit/AppKit.h>
 #import "MPQuickLookRenderer.h"
 #import "MPQuickLookPreferences.h"
 #import <hoedown/html.h>
@@ -577,7 +578,12 @@ static void mp_quicklook_render_hrule(
     NSMutableString *styles = [NSMutableString string];
 
     // Main CSS style
-    NSString *styleName = [self.preferences styleName];
+    // In the extension process NSApp follows macOS's appearance, never the
+    // app's own Appearance setting.
+    NSString *match = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:
+        @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    BOOL dark = [match isEqualToString:NSAppearanceNameDarkAqua];
+    NSString *styleName = [self.preferences styleNameForDarkAppearance:dark];
     NSString *stylePath = MPStylePathForName(styleName);
     NSString *styleContent = MPReadFileContents(stylePath);
 
