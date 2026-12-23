@@ -70,7 +70,8 @@ jobs:
           ELAPSED=$((ELAPSED + 1))
         done
         if kill -0 $APP_PID 2>/dev/null; then
-          kill $APP_PID 2>/dev/null
+          # $APP_PID is `open -W`; ending it leaves the app running.
+          pkill -f "$APP_PATH/Contents/MacOS/" 2>/dev/null
           TIMED_OUT=true
         fi
         EXIT_CODE=0
@@ -110,7 +111,8 @@ jobs:
           ELAPSED=$((ELAPSED + 1))
         done
         if kill -0 $APP_PID 2>/dev/null; then
-          kill $APP_PID 2>/dev/null
+          # $APP_PID is `open -W`; ending it leaves the app running.
+          pkill -f "$APP_PATH/Contents/MacOS/" 2>/dev/null
           TIMED_OUT=true
         fi
         EXIT_CODE=0
@@ -135,6 +137,11 @@ jobs:
         defaults delete app.macdown.macdown3000 2>/dev/null || true
 
         echo ""
+        # A leftover instance would receive later `macdown` requests in this job.
+        if pgrep -f "$APP_PATH/Contents/MacOS/" >/dev/null; then
+          echo "ERROR: MacDown is still running after the launch test"
+          exit 1
+        fi
         echo "=== Launch test completed successfully on ${{ matrix.os }} ==="
 
   # Keep in sync with the inline UI test in release.yml
