@@ -45,8 +45,8 @@
 
 // Keeps the preview off the network. The page's MathJax script comes from the
 // app bundle, and MathJax then asks its CDN for everything else; those
-// requests are sent to a file that does not exist. With mathJaxMissing set the
-// bundled script is refused as well, so the page has no MathJax object. With
+// requests are cancelled. With mathJaxMissing set the bundled script is
+// cancelled as well, so the page has no MathJax object. With
 // holdMathJaxConfig set, the request for MathJax's combined configuration goes
 // to a URL that MPHeldScriptProtocol holds, which keeps the page's MathJax
 // startup from finishing. WebKit reports each subframe commit to the document;
@@ -78,12 +78,10 @@
             [NSURL URLWithString:@"file:///mp-hold/mathjax-config.js"]];
     }
     BOOL isMathJax = [url.lastPathComponent isEqualToString:@"MathJax.js"];
+    // Only nil stops a load WebKit can serve from its memory cache; a
+    // rewritten request is ignored on a cache hit.
     if ([url.scheme hasPrefix:@"http"] || (self.mathJaxMissing && isMathJax))
-    {
-        NSURL *missing =
-            [NSURL fileURLWithPath:@"/var/empty/MPRenderDeferralTests.js"];
-        return [NSURLRequest requestWithURL:missing];
-    }
+        return nil;
     return request;
 }
 
@@ -108,8 +106,7 @@
 // Answers requests for file:///mp-hang/image.png with a response and no data,
 // ever, so a page that includes the image never finishes loading. The page's
 // Content-Security-Policy admits images only from data:, file:, http: and
-// https:, and http(s) is redirected by the test document, so the image is a
-// file URL.
+// https:, and the test document cancels http(s), so the image is a file URL.
 @interface MPHangingImageProtocol : NSURLProtocol
 @end
 
@@ -146,7 +143,7 @@
 #pragma mark - Held Script Protocol
 
 // Answers requests for file:///mp-hold/mathjax-config.js with nothing until
-// +releaseHeldRequest, which fails the request the way the missing file does.
+// +releaseHeldRequest, which fails the request as a missing file would.
 // WebKit expects the client callbacks on the thread that started the load.
 @interface MPHeldScriptProtocol : NSURLProtocol
 + (void)resetHold;
