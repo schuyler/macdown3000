@@ -95,7 +95,7 @@ GEM
     netrc (0.11.0)
     nkf (0.3.0)
     public_suffix (4.0.7)
-    rexml (3.4.8)
+    rexml (3.5.0)
     ruby-macho (4.1.0)
     securerandom (0.4.1)
     typhoeus (1.8.0)
