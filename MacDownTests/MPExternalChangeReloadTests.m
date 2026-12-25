@@ -34,6 +34,7 @@
 @property (weak) MPEditorView *editor;
 @property (copy) NSString *loadedString;
 - (void)handleExternalFileChange;
+- (void)stopFileWatching;
 - (void)processExternalFileChange;
 - (BOOL)shouldPromptBeforeReloadingExternalChanges;
 - (void)promptForReloadWithExternalChanges;
@@ -116,6 +117,25 @@
 - (void)parseAndHighlightNow {}
 - (void)clearHighlighting {}
 - (void)readClearTextStylesFromTextView {}
+@end
+
+
+// Counts the reverts NSDocument asks for.
+@interface MPRevertSpyDocument : MPDocument
+@property (nonatomic) NSUInteger revertCount;
+@end
+
+@implementation MPRevertSpyDocument
+
+- (BOOL)revertToContentsOfURL:(NSURL *)url ofType:(NSString *)typeName
+                        error:(NSError **)outError
+{
+    BOOL reverted = [super revertToContentsOfURL:url ofType:typeName
+                                           error:outError];
+    self.revertCount++;
+    return reverted;
+}
+
 @end
 
 
@@ -624,6 +644,29 @@
     [doc close];
 }
 
+// Issue #800: a sync client's rewrite has a newer date and the same bytes.
+- (void)testIdenticalBytesWithNewerTimestampNeitherPromptNorReload
+{
+    NSURL *url = [self writeTempFileWithContents:@"unchanged\r\n"];
+    NSDate *diskDate = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:url.path error:NULL][NSFileModificationDate];
+    for (NSNumber *edited in @[@NO, @YES])
+    {
+        MPProcessSpyDocument *doc = [MPProcessSpyDocument new];
+        doc.fileURL = url;
+        doc.fileType = @"net.daringfireball.markdown";
+        XCTAssertTrue([doc readFromURL:url ofType:doc.fileType error:NULL]);
+        doc.fileModificationDate = [NSDate distantPast];
+        doc.stubbedDocumentEdited = edited.boolValue;
+        [doc processExternalFileChange];
+        XCTAssertEqual(doc.promptCount, 0u);
+        XCTAssertEqual(doc.reloadCount, 0u);
+        XCTAssertEqualObjects(doc.fileModificationDate, diskDate,
+                              @"The next save must not report a conflict");
+        [doc close];
+    }
+}
+
 - (void)testDiskBaselineTracksSuccessfulSavesButNotRecoveryOrFailedSaves
 {
     for (NSNumber *operation in @[@0, @1, @2, @3, @4]) {
@@ -1085,9 +1128,8 @@
     [self assertUndo:YES leavesDocument:doc showing:external];
 }
 
-// A file rewritten with the text it already had (a formatter with nothing to
-// change, a touch) is reloaded too, because only its date is compared. The
-// history still describes that text, and stays.
+// Reloading the text the editor already shows keeps the history, which still
+// describes that text.
 - (void)testReloadOfUnchangedTextKeepsTheUndoHistory
 {
     MPDocument *doc = [self openDocumentWithContents:@"0123456789\n"];
@@ -1231,6 +1273,166 @@
                           @"The user's typed text survives the failed reload");
     XCTAssertTrue(doc.isDocumentEdited);
     [doc updateChangeCount:NSChangeCleared];
+}
+
+#pragma mark - Outside Writes Through File Coordination (Issue #800)
+
+// A document as the app has it with Auto Save on: registered as a file
+// presenter, so NSDocument itself reacts to coordinated writes.
+- (MPRevertSpyDocument *)openAutosavingDocumentWithContents:(NSString *)contents
+{
+    MPPreferences *prefs = [MPPreferences sharedInstance];
+    BOOL autoSave = prefs.editorAutoSave;
+    BOOL preview = prefs.editorStartInPreviewMode;
+    [self addTeardownBlock:^{
+        prefs.editorAutoSave = autoSave;
+        prefs.editorStartInPreviewMode = preview;
+    }];
+    prefs.editorAutoSave = YES;
+    prefs.editorStartInPreviewMode = NO;
+
+    NSURL *url = [self writeTempFileWithContents:contents];
+    NSError *error = nil;
+    MPRevertSpyDocument *doc = [[MPRevertSpyDocument alloc]
+        initWithContentsOfURL:url ofType:@"net.daringfireball.markdown"
+                        error:&error];
+    XCTAssertNotNil(doc, @"%@", error);
+    [[NSDocumentController sharedDocumentController] addDocument:doc];
+    [self addTeardownBlock:^{
+        [doc updateChangeCount:NSChangeCleared];
+        [doc close];
+    }];
+    MPLoadDocumentWindow(doc);
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{
+        return [doc.editor.string isEqualToString:contents];
+    }), @"Precondition: the editor shows the file's text");
+    doc.externalChangePromptPresenter = ^(void (^completion)(BOOL)) {
+        XCTFail(@"These writes must not ask about local changes");
+        completion(NO);
+    };
+    return doc;
+}
+
+// Replace the file the way a sync client does. The block runs on the main
+// thread after the document has let go of the file and before the write.
+- (void)coordinateWriteOf:(NSString *)contents to:(MPDocument *)doc
+              beforeWrite:(dispatch_block_t)beforeWrite
+{
+    NSURL *url = doc.fileURL;
+    NSDate *later = [doc.fileModificationDate dateByAddingTimeInterval:5.0];
+    __block BOOL finished = NO;
+    __block BOOL written = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        NSFileCoordinator *coordinator =
+            [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        [coordinator coordinateWritingItemAtURL:url
+            options:NSFileCoordinatorWritingForReplacing error:NULL
+            byAccessor:^(NSURL *target) {
+                if (beforeWrite)
+                    dispatch_sync(dispatch_get_main_queue(), beforeWrite);
+                written = [contents writeToURL:target atomically:YES
+                                      encoding:NSUTF8StringEncoding error:NULL]
+                    && [[NSFileManager defaultManager]
+                        setAttributes:@{NSFileModificationDate: later}
+                         ofItemAtPath:target.path error:NULL];
+            }];
+        dispatch_async(dispatch_get_main_queue(), ^{ finished = YES; });
+    });
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{ return finished; }));
+    XCTAssertTrue(written, @"Precondition: the file was written");
+}
+
+- (void)testCoordinatedRewriteOfTheSameBytesKeepsTheUndoHistory
+{
+    MPRevertSpyDocument *doc =
+        [self openAutosavingDocumentWithContents:@"0123456789\n"];
+    [self type:@"ABCDE" at:3 in:doc];
+    [self save:doc];
+
+    [self coordinateWriteOf:@"012ABCDE3456789\n" to:doc beforeWrite:nil];
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{ return doc.revertCount > 0; }),
+                  @"Precondition: NSDocument answered the write with a revert");
+
+    NSDate *diskDate = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:doc.fileURL.path
+                         error:NULL][NSFileModificationDate];
+    XCTAssertEqualObjects(doc.fileModificationDate, diskDate,
+                          @"The next save must not report a conflict");
+    XCTAssertTrue(doc.undoManager.canUndo,
+                  @"An unchanged file must keep the undo history");
+    [doc.undoManager undo];
+    XCTAssertEqualObjects(doc.editor.string, @"0123456789\n");
+}
+
+- (void)testCoordinatedRewriteOfTheSameBytesKeepsUnsavedTyping
+{
+    MPRevertSpyDocument *doc =
+        [self openAutosavingDocumentWithContents:@"0123456789\n"];
+
+    [self coordinateWriteOf:@"0123456789\n" to:doc beforeWrite:^{
+        [self type:@"ABCDE" at:3 in:doc];
+        // NSDocument notes the typing in a later event-loop turn than this.
+        [doc updateChangeCount:NSChangeDone];
+    }];
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{ return doc.revertCount > 0; }),
+                  @"Precondition: NSDocument answered the write with a revert");
+    [self spinRunLoopForInterval:0.05];
+
+    XCTAssertEqualObjects(doc.editor.string, @"012ABCDE3456789\n",
+                          @"Typing not saved yet must survive");
+    XCTAssertTrue(doc.isDocumentEdited);
+    [self save:doc];
+    XCTAssertEqualObjects([NSString stringWithContentsOfURL:doc.fileURL
+        encoding:NSUTF8StringEncoding error:NULL], @"012ABCDE3456789\n");
+}
+
+- (void)testCoordinatedWriteOfOtherContentsStillReloads
+{
+    MPRevertSpyDocument *doc =
+        [self openAutosavingDocumentWithContents:@"0123456789\n"];
+    [self type:@"ABCDE" at:3 in:doc];
+    [self save:doc];
+
+    // The file watcher would reload it too, and hide a skipped revert.
+    // A save restarts the watcher in a later main-queue turn, so wait first.
+    [self spinRunLoopForInterval:0.05];
+    [doc stopFileWatching];
+    [self coordinateWriteOf:@"from elsewhere\n" to:doc beforeWrite:nil];
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{ return doc.revertCount > 0; }),
+                  @"Precondition: NSDocument answered the write with a revert");
+    XCTAssertEqualObjects(doc.editor.string, @"from elsewhere\n",
+                          @"New contents must be shown");
+    XCTAssertFalse(doc.undoManager.canUndo);
+}
+
+// Reverting unsaved typing leaves the file's bytes as they were last read, so
+// the comparison alone would turn the user's own revert into a no-op.
+- (void)testRevertWithoutAnOutsideWriteDiscardsUnsavedTyping
+{
+    MPRevertSpyDocument *doc =
+        [self openAutosavingDocumentWithContents:@"0123456789\n"];
+    [self type:@"ABCDE" at:3 in:doc];
+
+    NSError *error = nil;
+    XCTAssertTrue([doc revertToContentsOfURL:doc.fileURL ofType:doc.fileType
+                                       error:&error], @"%@", error);
+    XCTAssertEqualObjects(doc.editor.string, @"0123456789\n");
+}
+
+// The answer to an outside write is one revert; a later one is the user's.
+- (void)testRevertAfterAnOutsideWriteDiscardsUnsavedTyping
+{
+    MPRevertSpyDocument *doc =
+        [self openAutosavingDocumentWithContents:@"0123456789\n"];
+    [self coordinateWriteOf:@"0123456789\n" to:doc beforeWrite:nil];
+    XCTAssertTrue(MPRunLoopUntil(10.0, ^BOOL{ return doc.revertCount > 0; }),
+                  @"Precondition: NSDocument answered the write with a revert");
+    [self type:@"ABCDE" at:3 in:doc];
+
+    NSError *error = nil;
+    XCTAssertTrue([doc revertToContentsOfURL:doc.fileURL ofType:doc.fileType
+                                       error:&error], @"%@", error);
+    XCTAssertEqualObjects(doc.editor.string, @"0123456789\n");
 }
 
 @end
