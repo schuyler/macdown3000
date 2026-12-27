@@ -31,6 +31,10 @@
             <key>QLSupportedContentTypes</key>
             <array>
                 <string>net.daringfireball.markdown</string>
+                <!-- Some apps register a bogus "com.unknown.md" UTI that claims
+                     the .md extension (e.g. TeXShop); match it so previews
+                     still work on those Macs. Harmless where it is absent. -->
+                <string>com.unknown.md</string>
             </array>
             <key>QLSupportedFilenameExtensions</key>
             <array>
