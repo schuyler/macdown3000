@@ -853,6 +853,39 @@
                   @"without crashing. Got: %@", html);
 }
 
+
+#pragma mark - Nesting Depth (#805)
+
+// Quick Look renders whenever Finder selects a file. Without a finite nesting
+// limit, one line of 100,000 '>' overflows the stack and crashes the extension.
+
+- (void)testQuickLookDeeplyNestedBlockquotesDoNotCrash
+{
+    NSString *markdown = [[@"" stringByPaddingToLength:100000
+                                            withString:@">"
+                                       startingAtIndex:0]
+                          stringByAppendingString:@" deep\n"];
+    NSString *html = [self.renderer renderMarkdown:markdown];
+    XCTAssertNotNil(html, @"Deeply nested block quotes must render");
+}
+
+// Hoedown pairs list items indented two spaces apart into siblings, so each
+// level here is indented four spaces further to nest 40 lists deep. The
+// deepest item carries inline markup, which also counts against the limit.
+
+- (void)testQuickLookFortyLevelNestedListRendersDeepestItem
+{
+    NSMutableString *markdown = [NSMutableString string];
+    for (NSUInteger i = 0; i < 39; i++)
+        [markdown appendFormat:@"%@- item\n",
+            [@"" stringByPaddingToLength:4 * i withString:@" " startingAtIndex:0]];
+    [markdown appendFormat:@"%@- **[deepest *x*](u)**\n",
+        [@"" stringByPaddingToLength:4 * 39 withString:@" " startingAtIndex:0]];
+    NSString *html = [self.renderer renderMarkdown:markdown];
+    XCTAssertTrue([html containsString:@"deepest"],
+                  @"A 40-level nested list must render its deepest item. Got: %@", html);
+}
+
 @end
 
 #else
