@@ -169,13 +169,16 @@ static void MPSet(MPPreferences *preferences, NSString *key, id value)
     return editor.backgroundColor;
 }
 
+/// The appearance popup, found by its binding: the item titles are localized
+/// ("Systemeinstellung", "Hell", "Dunkel" on a German Mac).
 - (NSPopUpButton *)appearancePopupIn:(NSView *)view
 {
     if ([view isKindOfClass:[NSPopUpButton class]])
     {
         NSPopUpButton *popup = (NSPopUpButton *)view;
-        NSArray *titles = [popup.itemArray valueForKey:@"title"];
-        if ([titles isEqualToArray:@[@"System", @"Light", @"Dark"]])
+        NSDictionary *binding = [popup infoForBinding:NSSelectedTagBinding];
+        if ([binding[NSObservedKeyPathKey]
+                isEqualToString:@"self.preferences.appAppearance"])
             return popup;
     }
     for (NSView *sub in view.subviews)
