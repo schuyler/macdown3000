@@ -431,6 +431,9 @@ typedef NS_ENUM(NSInteger, MPReferenceKind) {
 @property (copy) NSData *diskContentFingerprint;
 @property (copy) NSData *pendingDiskFingerprint;
 @property BOOL collectingDiskFingerprint;
+// Issue #800: Set for a moment after another process writes the file through
+// file coordination. NSDocument may answer such a write with a revert.
+@property (strong) id outsideWriteToken;
 
 // Issue #543: State for collapsing bursts of external-change notifications.
 // externalChangeCoalescePending is set while a debounced decision is in flight;
@@ -1679,6 +1682,68 @@ static void MPAlignReferenceRange(const uint8_t *editor, NSRange er,
     self.loadedString = content;
     [self reloadFromLoadedString];
     return YES;
+}
+
+// Issue #800: With autosaving in place, NSDocument reverts to the file after
+// another process writes it through file coordination, as sync clients do. The
+// revert clears the undo history and drops typing that is not saved yet, even
+// if the file still holds the bytes last read or saved. The revert arrives in
+// a later main-queue turn than the reacquirer, so the token outlives it.
+- (void)relinquishPresentedItemToWriter:
+    (void (^)(void (^reacquirer)(void)))writer
+{
+    if (![[self class] autosavesInPlace])
+    {
+        [super relinquishPresentedItemToWriter:writer];
+        return;
+    }
+    __weak MPDocument *weakSelf = self;
+    [super relinquishPresentedItemToWriter:^(void (^reacquirer)(void)) {
+        writer(^{
+            id token = [[NSObject alloc] init];
+            weakSelf.outsideWriteToken = token;
+            if (reacquirer)
+                reacquirer();
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
+                dispatch_get_main_queue(), ^{
+                    MPDocument *strongSelf = weakSelf;
+                    if (strongSelf.outsideWriteToken == token)
+                        strongSelf.outsideWriteToken = nil;
+                });
+        });
+    }];
+}
+
+- (IBAction)revertDocumentToSaved:(id)sender
+{
+    // A revert the user asks for always goes through.
+    self.outsideWriteToken = nil;
+    [super revertDocumentToSaved:sender];
+}
+
+- (BOOL)revertToContentsOfURL:(NSURL *)url ofType:(NSString *)typeName
+                        error:(NSError **)outError
+{
+    BOOL followsOutsideWrite = self.outsideWriteToken != nil;
+    self.outsideWriteToken = nil;
+    if (followsOutsideWrite && [url isEqual:self.fileURL]
+        && self.diskContentFingerprint)
+    {
+        // The date is read before the contents: a write between the two then
+        // leaves a date older than the file's, and is still noticed.
+        NSDate *date = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:url.path error:NULL][NSFileModificationDate];
+        NSData *data = [NSData dataWithContentsOfURL:url options:0 error:NULL];
+        if (date && data && [MPDocumentContentFingerprint(data)
+                             isEqual:self.diskContentFingerprint])
+        {
+            // Without the new date, the next save would report a conflict.
+            self.fileModificationDate = date;
+            return YES;
+        }
+    }
+    return [super revertToContentsOfURL:url ofType:typeName error:outError];
 }
 
 - (BOOL)prepareSavePanel:(NSSavePanel *)savePanel
@@ -5597,17 +5662,23 @@ to link outside that scope.", \
 
     NSDate *diskModDate = attrs[NSFileModificationDate];
 
-    // Backup restores can preserve or decrease the timestamp. With the same
-    // date, compare against the bytes actually read/saved, not the dirty editor.
-    if (currentModDate && diskModDate &&
-        [diskModDate compare:currentModDate] != NSOrderedDescending)
+    // Neither date settles it: backup restores can preserve or decrease the
+    // timestamp, and sync clients rewrite a file with the bytes it already had.
+    // Compare against the bytes actually read/saved, not the dirty editor.
+    BOOL isNewer = !currentModDate || !diskModDate ||
+        [diskModDate compare:currentModDate] == NSOrderedDescending;
+    NSData *diskData = self.diskContentFingerprint
+        ? [NSData dataWithContentsOfURL:self.fileURL options:0 error:&error]
+        : nil;
+    if (diskData && [MPDocumentContentFingerprint(diskData)
+                     isEqual:self.diskContentFingerprint])
     {
-        if (!self.diskContentFingerprint) return;
-        NSData *diskData = [NSData dataWithContentsOfURL:self.fileURL
-                                              options:0 error:&error];
-        if (!diskData || [MPDocumentContentFingerprint(diskData)
-                         isEqual:self.diskContentFingerprint]) return;
+        if (isNewer && diskModDate)
+            self.fileModificationDate = diskModDate;
+        return;
     }
+    if (!isNewer && !diskData)
+        return;
 
     // File has been modified externally.
     if ([self shouldPromptBeforeReloadingExternalChanges])
