@@ -1705,4 +1705,40 @@
     XCTAssertFalse([html containsString:@"<h"], @"%@", html);
 }
 
+#pragma mark - Nesting Depth (#805)
+
+// Hoedown parses nested block quotes recursively. Without a finite nesting
+// limit, one line of 100,000 '>' overflows the stack and crashes.
+
+- (void)testDeeplyNestedBlockquotesDoNotCrash
+{
+    NSString *markdown = [[@"" stringByPaddingToLength:100000
+                                            withString:@">"
+                                       startingAtIndex:0]
+                          stringByAppendingString:@" deep\n"];
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertNotNil(html, @"Deeply nested block quotes must render");
+}
+
+// Hoedown pairs list items indented two spaces apart into siblings, so each
+// level here is indented four spaces further to nest 40 lists deep. The
+// deepest item carries inline markup, which also counts against the limit.
+
+- (void)testFortyLevelNestedListRendersDeepestItem
+{
+    NSMutableString *markdown = [NSMutableString string];
+    for (NSUInteger i = 0; i < 39; i++)
+        [markdown appendFormat:@"%@- item\n",
+            [@"" stringByPaddingToLength:4 * i withString:@" " startingAtIndex:0]];
+    [markdown appendFormat:@"%@- **[deepest *x*](u)**\n",
+        [@"" stringByPaddingToLength:4 * 39 withString:@" " startingAtIndex:0]];
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:0
+                            rendererFlags:0];
+    XCTAssertTrue([html containsString:@"deepest"],
+                  @"A 40-level nested list must render its deepest item. Got: %@", html);
+}
+
 @end

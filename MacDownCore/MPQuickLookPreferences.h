@@ -90,6 +90,12 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (int)rendererFlags;
 
+/**
+ * Whether a paragraph consisting only of [TOC] is replaced with a table of
+ * contents. Reads the app's htmlRendersTOC preference; defaults to NO.
+ */
+- (BOOL)rendersTOC;
+
 #pragma mark - Feature Availability (Always Disabled for Quick Look)
 
 /**

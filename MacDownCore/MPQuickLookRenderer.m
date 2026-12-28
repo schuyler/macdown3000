@@ -18,7 +18,9 @@ NSString * const MPQuickLookRendererErrorDomain = @"MPQuickLookRendererErrorDoma
 
 // Constants
 static NSString * const kMPPrismThemeDirectory = @"Prism/themes";
-static size_t kMPRendererNestingLevel = SIZE_MAX;
+// Mirrors kMPRendererNestingLevel in MPRenderer.m; see the comment there.
+static size_t kMPRendererNestingLevel = 128;
+static int kMPRendererTOCLevel = 6;  // h1 to h6.
 
 // Renderer flags from hoedown_html_patch.h
 static unsigned int HOEDOWN_HTML_BLOCKCODE_INFORMATION = (1 << 6);
@@ -382,6 +384,56 @@ static void mp_quicklook_render_header(
     hoedown_buffer_free(slug);
 }
 
+// Emit a table of contents entry linking to the heading's slug id, opening and
+// closing nested lists as the heading level changes; hoedown's TOC doc_footer
+// closes the lists still open. Mirrors hoedown_patch_render_toc_header() in
+// hoedown_html_patch.c, which is compiled only into the app.
+static void mp_quicklook_render_toc_header(
+    hoedown_buffer *ob, const hoedown_buffer *content, int level,
+    const hoedown_renderer_data *data)
+{
+    hoedown_html_renderer_state *state = data->opaque;
+
+    if (level > state->toc_data.nesting_level)
+        return;
+
+    if (state->toc_data.current_level == 0)
+        state->toc_data.level_offset = level - 1;
+    level -= state->toc_data.level_offset;
+
+    if (level > state->toc_data.current_level) {
+        while (level > state->toc_data.current_level) {
+            if (state->toc_data.current_level == 0)
+                HOEDOWN_BUFPUTSL(ob, "<ul class=\"toc\">\n<li>\n");
+            else
+                HOEDOWN_BUFPUTSL(ob, "<ul>\n<li>\n");
+            state->toc_data.current_level++;
+        }
+    } else if (level < state->toc_data.current_level) {
+        HOEDOWN_BUFPUTSL(ob, "</li>\n");
+        while (level < state->toc_data.current_level) {
+            HOEDOWN_BUFPUTSL(ob, "</ul>\n</li>\n");
+            state->toc_data.current_level--;
+        }
+        HOEDOWN_BUFPUTSL(ob, "<li>\n");
+    } else {
+        HOEDOWN_BUFPUTSL(ob, "</li>\n<li>\n");
+    }
+
+    hoedown_buffer *slug =
+        mp_quicklook_new_growable_buffer(content ? content->size : 16);
+    mp_quicklook_slugify(slug, content);
+    if (slug->size == 0)
+        HOEDOWN_BUFPUTSL(slug, "section");
+    HOEDOWN_BUFPUTSL(ob, "<a href=\"#");
+    hoedown_buffer_put(ob, slug->data, slug->size);
+    HOEDOWN_BUFPUTSL(ob, "\">");
+    hoedown_buffer_free(slug);
+    state->toc_data.header_count++;
+    if (content) hoedown_buffer_put(ob, content->data, content->size);
+    HOEDOWN_BUFPUTSL(ob, "</a>\n");
+}
+
 /**
  * Custom blockcode renderer that adds Prism language classes without scripts.
  */
@@ -545,7 +597,48 @@ static void mp_quicklook_render_hrule(
     hoedown_document_free(document);
     hoedown_html_renderer_free(renderer);
 
+    if (result && [self.preferences rendersTOC])
+        result = [self stringByInsertingTOCIntoHTML:result
+                                      fromInputData:inputData
+                                         extensions:extensions];
+
     return result ?: @"";
+}
+
+// Replace each paragraph consisting only of [TOC] with an outline rendered in
+// a second pass over the same input. Mirrors MPHTMLFromMarkdown() in
+// MPRenderer.m.
+- (NSString *)stringByInsertingTOCIntoHTML:(NSString *)html
+                             fromInputData:(NSData *)inputData
+                                extensions:(int)extensions
+{
+    hoedown_renderer *tocRenderer =
+        hoedown_html_toc_renderer_new(kMPRendererTOCLevel);
+    tocRenderer->header = mp_quicklook_render_toc_header;
+    hoedown_document *document = hoedown_document_new(
+        tocRenderer, extensions, kMPRendererNestingLevel);
+    hoedown_buffer *ob = hoedown_buffer_new(64);
+    hoedown_document_render(document, ob, inputData.bytes, inputData.length);
+    NSString *toc = [[NSString alloc] initWithBytes:ob->data
+                                             length:ob->size
+                                           encoding:NSUTF8StringEncoding] ?: @"";
+    hoedown_buffer_free(ob);
+    hoedown_document_free(document);
+    hoedown_html_renderer_free(tocRenderer);
+
+    static NSRegularExpression *tocRegex = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        tocRegex = [[NSRegularExpression alloc]
+            initWithPattern:@"<p.*?>\\s*\\[TOC\\]\\s*</p>"
+                    options:NSRegularExpressionCaseInsensitive
+                      error:NULL];
+    });
+    return [tocRegex stringByReplacingMatchesInString:html
+                                              options:0
+                                                range:NSMakeRange(0, html.length)
+                                         withTemplate:
+        [NSRegularExpression escapedTemplateForString:toc]];
 }
 
 - (NSString *)wrapBodyInHTML:(NSString *)body

@@ -24,6 +24,7 @@ static NSString * const kMPExtensionAutolinkKey = @"extensionAutolink";
 static NSString * const kMPExtensionStrikethroughKey = @"extensionStrikethough"; // Note: typo matches original
 static NSString * const kMPHtmlTaskListKey = @"htmlTaskList";
 static NSString * const kMPHtmlHideHorizontalRulesKey = @"htmlHideHorizontalRules";
+static NSString * const kMPHtmlRendersTOCKey = @"htmlRendersTOC";
 
 // Default values
 static NSString * const kMPDefaultStyleName = @"GitHub2";
@@ -141,6 +142,12 @@ static NSString * const kMPDefaultHighlightingThemeName = @"tomorrow";
 - (BOOL)hideHorizontalRules
 {
     return [self boolPreferenceForKey:kMPHtmlHideHorizontalRulesKey
+                         defaultValue:NO];
+}
+
+- (BOOL)rendersTOC
+{
+    return [self boolPreferenceForKey:kMPHtmlRendersTOCKey
                          defaultValue:NO];
 }
 

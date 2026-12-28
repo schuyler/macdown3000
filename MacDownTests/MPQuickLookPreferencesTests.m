@@ -360,6 +360,79 @@ static NSString * const kMPDarkStyleMarker = @"background-color: #0d1117";
 }
 
 
+#pragma mark - Table of Contents (#804)
+
+// Renderer behaviour lives here because it follows the app's htmlRendersTOC
+// preference, which MPWithSuiteValues sets.
+
+static NSString * const kMPTOCMarkdown = @"[TOC]\n\n# Alpha\n\n## Beta\n";
+
+- (void)testTOCReplacesMarkerWhenPreferenceOn
+{
+    MPWithSuiteValues(@{@"htmlRendersTOC": @YES}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init]
+                          renderMarkdown:kMPTOCMarkdown];
+        XCTAssertTrue([html containsString:@"<ul class=\"toc\">"], @"%@", html);
+        XCTAssertTrue([html containsString:@"href=\"#alpha\""], @"%@", html);
+        XCTAssertTrue([html containsString:@"href=\"#beta\""], @"%@", html);
+        XCTAssertTrue([html containsString:@"id=\"alpha\""], @"%@", html);
+        XCTAssertTrue([html containsString:@"id=\"beta\""], @"%@", html);
+        XCTAssertFalse([html containsString:@"[TOC]"], @"%@", html);
+    });
+}
+
+- (void)testTOCMarkerIsCaseInsensitive
+{
+    MPWithSuiteValues(@{@"htmlRendersTOC": @YES}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init]
+                          renderMarkdown:@"[toc]\n\n# Alpha\n"];
+        XCTAssertTrue([html containsString:@"<ul class=\"toc\">"], @"%@", html);
+        XCTAssertTrue([html containsString:@"href=\"#alpha\""], @"%@", html);
+        XCTAssertFalse([html containsString:@"[toc]"], @"%@", html);
+    });
+}
+
+- (void)testTOCNestsSubheadingUnderHeading
+{
+    MPWithSuiteValues(@{@"htmlRendersTOC": @YES}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init]
+                          renderMarkdown:kMPTOCMarkdown];
+        NSRange toc = [html rangeOfString:@"<ul class=\"toc\">"];
+        XCTAssertNotEqual(toc.location, NSNotFound, @"%@", html);
+        if (toc.location == NSNotFound)
+            return;
+        NSString *rest = [html substringFromIndex:NSMaxRange(toc)];
+        NSRange alpha = [rest rangeOfString:@"href=\"#alpha\""];
+        NSRange inner = [rest rangeOfString:@"<ul>"];
+        NSRange beta = [rest rangeOfString:@"href=\"#beta\""];
+        NSRange close = [rest rangeOfString:@"</ul>"];
+        XCTAssertTrue(alpha.location < inner.location
+                      && inner.location < beta.location
+                      && beta.location < close.location,
+                      @"Beta's entry must sit in a list nested under Alpha's. Got: %@", html);
+    });
+}
+
+- (void)testTOCMarkerStaysLiteralWhenPreferenceUnset
+{
+    MPWithSuiteValues(@{@"htmlRendersTOC": [NSNull null]}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init]
+                          renderMarkdown:kMPTOCMarkdown];
+        XCTAssertTrue([html containsString:@"<p>[TOC]</p>"], @"%@", html);
+        XCTAssertFalse([html containsString:@"class=\"toc\""], @"%@", html);
+    });
+}
+
+- (void)testTOCMarkerStaysLiteralWhenPreferenceOff
+{
+    MPWithSuiteValues(@{@"htmlRendersTOC": @NO}, ^{
+        NSString *html = [[[MPQuickLookRenderer alloc] init]
+                          renderMarkdown:kMPTOCMarkdown];
+        XCTAssertTrue([html containsString:@"<p>[TOC]</p>"], @"%@", html);
+        XCTAssertFalse([html containsString:@"class=\"toc\""], @"%@", html);
+    });
+}
+
 #pragma mark - Edge Cases
 
 - (void)testHandlesMissingPreferences

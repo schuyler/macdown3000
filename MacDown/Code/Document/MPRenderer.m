@@ -30,7 +30,11 @@ NSString * const kMPMathJaxCDN =
 static NSString * const kMPPrismScriptDirectory = @"Prism/components";
 static NSString * const kMPPrismThemeDirectory = @"Prism/themes";
 static NSString * const kMPPrismPluginDirectory = @"Prism/plugins";
-static size_t kMPRendererNestingLevel = SIZE_MAX;
+// Hoedown parses nested blocks recursively, so an unbounded limit lets deeply
+// nested input (e.g. one line of 100,000 '>') overflow the stack. 128 keeps
+// ~80 levels of nested lists, while a 512 KB stack was measured to survive a
+// limit of 1024 and crash at 2048. Content nested past the limit is dropped.
+static size_t kMPRendererNestingLevel = 128;
 static int kMPRendererTOCLevel = 6;  // h1 to h6.
 static const NSTimeInterval kMPRendererLoadingPollInterval = 0.01;
 
